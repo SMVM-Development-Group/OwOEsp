@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cstddef>
 #include <algorithm>
 #include <filesystem>
 #ifdef _WIN32
@@ -17,6 +18,16 @@
 // Slots: configs/<name>.cfg neben der EXE (gleiches Format).
 // ─────────────────────────────────────────────────────────────────────────────
 namespace fs = std::filesystem;
+
+extern FILE* g_logFile;
+
+// Config-Ereignisse landen sonst nur auf stdout — im Release-Build ist das
+// unsichtbar. Spiegel wie OnlineConfigs/OffsetsUpdater: Konsole + Logfile.
+#ifdef printf
+#undef printf
+#endif
+#define printf(...) do { ::printf(__VA_ARGS__); \
+    if (g_logFile) { ::fprintf(g_logFile, __VA_ARGS__); ::fflush(g_logFile); } } while (0)
 
 static const char* CONFIG_PATH = "PixelMommySense.cfg";
 
@@ -59,10 +70,10 @@ static void SanitizeConfig() {
     if (g_cfg.radarAlpha < 0.1f || g_cfg.radarAlpha > 1.f) g_cfg.radarAlpha = 0.88f;
     if (g_cfg.espBoxStyle < 0 || g_cfg.espBoxStyle > 2) g_cfg.espBoxStyle = 0;
     if (g_cfg.spottedMode < 0 || g_cfg.spottedMode > 2) g_cfg.spottedMode = 2;
-    if (g_cfg.targetFps < 0) g_cfg.targetFps = 0;
+    if (g_cfg.targetFps < -1) g_cfg.targetFps = -1;  // -1 = wirklich unbegrenzt
     if (g_cfg.targetFps > 1000) g_cfg.targetFps = 1000;
         if (g_cfg.readerHz < 60) g_cfg.readerHz = 60;
-        if (g_cfg.readerHz > 240) g_cfg.readerHz = 240; // mehr ist reine CPU-Last
+        if (g_cfg.readerHz > 360) g_cfg.readerHz = 360; // mehr ist reine CPU-Last
     // Menue-Look (Glutenium-Style)
     if (g_cfg.menuTheme < 0 || g_cfg.menuTheme > 3) g_cfg.menuTheme = 0;
     for (int i = 0; i < 3; ++i) {
@@ -120,6 +131,41 @@ static void SanitizeConfig() {
     g_cfg.ballAimEnable    = false;
     g_cfg.rainbow          = false;
     g_cfg.coordSaverEnable = false;
+    // ── AutoChat ─────────────────────────────────────────────────────────────
+    if (g_cfg.autoChatPersonality < 0 || g_cfg.autoChatPersonality > 2)
+        g_cfg.autoChatPersonality = 0;
+    g_cfg.autoChatName[sizeof(g_cfg.autoChatName) - 1] = '\0';
+    if (!g_cfg.autoChatName[0])
+        snprintf(g_cfg.autoChatName, sizeof(g_cfg.autoChatName), "OwO-GPT");
+    g_cfg.autoChatLogPath[sizeof(g_cfg.autoChatLogPath) - 1] = '\0';
+    g_cfg.autoChatAiModel[sizeof(g_cfg.autoChatAiModel) - 1] = '\0';
+    g_cfg.autoChatAiKey[sizeof(g_cfg.autoChatAiKey) - 1] = '\0';
+    g_cfg.autoChatAiUrl[sizeof(g_cfg.autoChatAiUrl) - 1] = '\0';
+    if (g_cfg.autoChatAiProvider < 0 || g_cfg.autoChatAiProvider > 4)
+        g_cfg.autoChatAiProvider = 1;
+    // "openai" war der alte Pollinations-Default — bei Key-Anbietern leeren,
+    // damit der jeweilige Modell-Default greift.
+    if (g_cfg.autoChatAiProvider != 0 && !strcmp(g_cfg.autoChatAiModel, "openai"))
+        g_cfg.autoChatAiModel[0] = '\0';
+    if (g_cfg.autoChatChance < 0) g_cfg.autoChatChance = 0;
+    if (g_cfg.autoChatChance > 100) g_cfg.autoChatChance = 100;
+    if (g_cfg.autoChatCooldownMs < 1000) g_cfg.autoChatCooldownMs = 1000;
+    if (g_cfg.autoChatCooldownMs > 60000) g_cfg.autoChatCooldownMs = 60000;
+
+    // ── Anti Recoil ─────────────────────────────────────────────────────────
+    // 0 = automatisch (Spiel-Sensitivitaet), sonst 0.05..20.
+    if (g_cfg.antiRecoilSensitivity < 0.f)  g_cfg.antiRecoilSensitivity = 0.f;
+    if (g_cfg.antiRecoilSensitivity > 20.f) g_cfg.antiRecoilSensitivity = 20.f;
+    if (g_cfg.antiRecoilStrength < 0.f)     g_cfg.antiRecoilStrength = 0.f;
+    if (g_cfg.antiRecoilStrength > 150.f)   g_cfg.antiRecoilStrength = 150.f;
+    if (g_cfg.antiRecoilXScale < 0.5f)      g_cfg.antiRecoilXScale = 0.5f;
+    if (g_cfg.antiRecoilXScale > 2.0f)      g_cfg.antiRecoilXScale = 2.0f;
+    if (g_cfg.antiRecoilYScale < 0.5f)      g_cfg.antiRecoilYScale = 0.5f;
+    if (g_cfg.antiRecoilYScale > 2.0f)      g_cfg.antiRecoilYScale = 2.0f;
+    if (g_cfg.antiRecoilHumanize < 0.f)     g_cfg.antiRecoilHumanize = 0.f;
+    if (g_cfg.antiRecoilHumanize > 100.f)   g_cfg.antiRecoilHumanize = 100.f;
+    if (g_cfg.antiRecoilMaxShots < 0)       g_cfg.antiRecoilMaxShots = 0;
+    if (g_cfg.antiRecoilMaxShots > 100)     g_cfg.antiRecoilMaxShots = 100;
 }
 
 static bool LoadFromPath(const char* path) {
@@ -131,11 +177,48 @@ static bool LoadFromPath(const char* path) {
     long sz = ftell(f);
     rewind(f);
     bool ok = false;
-    if (sz > 0) {
+    // Alte Roh-Struct-Configs (andere Struct-Groesse) sind kein Layout,
+    // das dieser Build lesen kann: Bytes landen in fremden Feldern und
+    // kippen u.a. den Overlay-Pfad (schwarzes Overlay). Lieber Defaults.
+    if (sz > 0 && (size_t)sz < offsetof(Config, cfgRev)) {
+        printf("[cfg] %s zu alt (%ld B < %zu B) — nicht geladen, Defaults bleiben\n",
+               path, sz, offsetof(Config, cfgRev));
+    } else if (sz > 0) {
         size_t toRead = (size_t)sz;
         if (toRead > sizeof(Config)) toRead = sizeof(Config);
         size_t got = fread(&tmp, 1, toRead, f);
-        if (got > 0) { g_cfg = tmp; ok = true; }
+        if (got > 0) {
+            g_cfg = tmp;
+            // Migration auf Rev 4: DComp hat auf manchen Systemen ein opakes
+            // schwarzes Vollbild erzeugt -> zurueck auf den bewaehrten
+            // Layered-Pfad, VSync aus, Reader 240. Einmalig, danach gilt die
+            // Config des Users.
+            if (g_cfg.cfgRev < 4) {
+                g_cfg.overlayDcomp = false;
+                g_cfg.overlayVsync = false;
+                g_cfg.targetFps    = 0;
+                g_cfg.readerHz     = 240;
+                printf("[cfg] Migration auf Rev 4 (Layered-Default, VSync aus, Reader 240)\n");
+            }
+            // Migration auf Rev 5: triggerbotCheckVis prueft Sichtbarkeit ein
+            // zweites Mal, obwohl die Crosshair-ID nur Sichtbares trifft. Bei
+            // staler Spotted-Maske schluckte das jeden Schuss -> aus.
+            if (g_cfg.cfgRev < 5) {
+                g_cfg.triggerbotCheckVis = false;
+                printf("[cfg] Migration auf Rev 5 (Triggerbot-Vis-Doppelcheck aus)\n");
+            }
+            g_cfg.cfgRev = 5;
+            ok = true;
+            printf("[cfg] geladen: %s (%ld B, Rev %u) | aim=%d key=0x%X vis=%d fov=%.0f smooth=%.1f"
+                   " | trig=%d key=0x%X vis=%d | dcomp=%d vsync=%d hz=%d fps=%d\n",
+                   path, sz, g_cfg.cfgRev,
+                   (int)g_cfg.aimEnable, g_cfg.aimKey, (int)g_cfg.aimCheckVis,
+                   g_cfg.aimFov, g_cfg.aimSmooth,
+                   (int)g_cfg.triggerbotEnable, g_cfg.triggerbotKey,
+                   (int)g_cfg.triggerbotCheckVis,
+                   (int)g_cfg.overlayDcomp, (int)g_cfg.overlayVsync,
+                   g_cfg.readerHz, g_cfg.targetFps);
+        }
     }
     fclose(f);
     if (ok) SanitizeConfig();
@@ -147,6 +230,7 @@ void SaveConfig() {
     if (fopen_s(&f, CONFIG_PATH, "wb") == 0 && f) {
         fwrite(&g_cfg, sizeof(Config), 1, f);
         fclose(f);
+        printf("[cfg] gespeichert: %s (%zu B, Rev %u)\n", CONFIG_PATH, sizeof(Config), g_cfg.cfgRev);
     }
 }
 

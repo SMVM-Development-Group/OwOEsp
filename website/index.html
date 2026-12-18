@@ -1,0 +1,610 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CS2 Radar</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%23ff9f43'/></svg>" />
+<style>
+  :root{
+    --bg:#0b0d10; --panel:#14181e; --panel2:#1a202a; --line:#242c37;
+    --txt:#e9edf3; --dim:#8b95a5; --accent:#ff9f43; --danger:#ff6b6b;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;overflow:hidden;background:var(--bg);color:var(--txt);
+       font:14px/1.45 system-ui,"Segoe UI",Roboto,sans-serif;user-select:none}
+  #app{position:fixed;inset:0;display:flex;flex-direction:column}
+
+  /* ---------- top bar ---------- */
+  #top{display:flex;align-items:center;gap:14px;padding:10px 16px;
+       background:linear-gradient(180deg,#12161c,#0d1116);border-bottom:1px solid var(--line);z-index:5}
+  .logo{font-weight:800;letter-spacing:.10em;font-size:15px;white-space:nowrap}
+  .logo b{color:var(--accent)}
+  select,input{font:inherit;color:var(--txt);background:var(--panel2);
+       border:1px solid var(--line);border-radius:8px;padding:7px 10px;outline:none}
+  select:focus,input:focus{border-color:var(--accent)}
+  .spacer{flex:1}
+  .chip{display:flex;align-items:center;gap:9px;background:var(--panel2);border:1px solid var(--line);
+        border-radius:999px;padding:5px 6px 5px 12px;max-width:340px}
+  .chip .dot{width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none}
+  .chip .nm{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  button{font:inherit;color:var(--txt);background:var(--panel2);border:1px solid var(--line);
+         border-radius:8px;padding:6px 12px;cursor:pointer;transition:border-color .15s,background .15s}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#141414;font-weight:700}
+  button.primary:hover{filter:brightness(1.08)}
+  button.ghost{background:transparent}
+
+  /* ---------- stage ---------- */
+  #stage{position:relative;flex:1;min-height:0}
+  canvas{position:absolute;inset:0;display:block;cursor:crosshair;touch-action:none}
+
+  /* ---------- markers panel ---------- */
+  #panel{position:absolute;top:14px;right:14px;bottom:14px;width:250px;display:flex;flex-direction:column;
+         background:rgba(20,24,30,.92);border:1px solid var(--line);border-radius:14px;overflow:hidden;
+         backdrop-filter:blur(8px);z-index:4}
+  #panel.hidden{display:none}
+  #panel header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);
+                font-weight:700;font-size:12px;letter-spacing:.08em;color:var(--dim)}
+  #mlist{flex:1;overflow:auto;padding:6px}
+  .mrow{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:8px}
+  .mrow:hover{background:var(--panel2)}
+  .mrow .n{width:20px;height:20px;border-radius:50%;background:var(--accent);color:#141414;
+           display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;flex:none}
+  .mrow .c{flex:1;font-variant-numeric:tabular-nums;color:var(--dim);font-size:12.5px;
+           overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mrow button{border:none;background:transparent;color:var(--dim);padding:2px 6px;border-radius:6px}
+  .mrow button:hover{color:var(--danger)}
+  .empty{padding:14px;color:var(--dim);font-size:12.5px;text-align:center}
+
+  /* ---------- bottom bar ---------- */
+  #bottom{display:flex;align-items:center;gap:14px;padding:8px 16px;border-top:1px solid var(--line);
+          background:#0d1116;color:var(--dim);font-size:12.5px;z-index:5}
+  #coords{font-variant-numeric:tabular-nums;color:var(--txt);min-width:190px}
+  .hint{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #zoomLbl{min-width:48px;text-align:center;font-variant-numeric:tabular-nums}
+  .zbtn{padding:2px 10px;border-radius:7px}
+
+  /* ---------- live ---------- */
+  #liveBtn{display:flex;align-items:center;gap:8px;border-radius:999px;padding:6px 14px;
+           font-weight:700;letter-spacing:.04em}
+  #liveBtn .ldot{width:8px;height:8px;border-radius:50%;background:#5a6472;transition:background .2s}
+  #liveBtn.wait .ldot{background:#e8c14d}
+  #liveBtn.on .ldot{background:#35d07f;box-shadow:0 0 8px rgba(53,208,127,.7)}
+  #liveBtn.err .ldot{background:#ff5c5c}
+  #liveBtn.on{border-color:rgba(53,208,127,.45)}
+  #liveBtn.err{border-color:rgba(255,92,92,.45)}
+
+  /* ---------- start overlay ---------- */
+  #start{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+         background:rgba(6,8,11,.72);backdrop-filter:blur(10px);z-index:20}
+  #start.hidden{display:none}
+  .card{width:min(92vw,420px);background:var(--panel);border:1px solid var(--line);border-radius:18px;
+        padding:26px 26px 22px;box-shadow:0 30px 80px rgba(0,0,0,.6)}
+  .card h1{margin:0 0 4px;font-size:22px;letter-spacing:.02em}
+  .card h1 b{color:var(--accent)}
+  .card p{margin:0 0 6px;color:var(--dim);font-size:13px}
+  .card label{display:block;font-size:12px;color:var(--dim);margin:14px 0 6px;letter-spacing:.05em;font-weight:700}
+  .card input,.card select{width:100%;padding:10px 12px}
+  .card button.primary{width:100%;margin-top:22px;padding:11px}
+  #startErr{color:var(--danger);font-size:12.5px;margin-top:10px;min-height:16px}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <div class="logo">CS2 <b>RADAR</b></div>
+    <select id="mapSel" title="Map"></select>
+    <div class="spacer"></div>
+    <button id="liveBtn" title="Connect / disconnect live relay"><span class="ldot"></span>LIVE</button>
+    <div class="chip"><span class="dot"></span><span class="nm" id="nameChip">&ndash;</span>
+      <button id="changeBtn" class="ghost" title="Change name">&#9998;</button></div>
+  </div>
+
+  <div id="stage">
+    <canvas id="cv"></canvas>
+
+    <div id="panel">
+      <header>MARKERS <span id="mcount">0</span><span class="spacer"></span>
+        <button id="clearBtn" class="ghost" title="Remove all markers">clear</button></header>
+      <div id="mlist"></div>
+    </div>
+
+    <div id="start">
+      <div class="card">
+        <h1>CS2 <b>Radar</b></h1>
+        <p>Enter your name and open a map.</p>
+        <label for="nameIn">PLAYER NAME</label>
+        <input id="nameIn" maxlength="40" placeholder="Your Steam name" autocomplete="off" />
+        <label for="mapIn">MAP</label>
+        <select id="mapIn"></select>
+        <label for="relayIn">LIVE RELAY (OPTIONAL)</label>
+        <input id="relayIn" placeholder="http://localhost:8765" autocomplete="off" />
+        <button id="openBtn" class="primary">Open radar</button>
+        <div id="startErr"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="bottom">
+    <div id="coords">x &mdash; , y &mdash;</div>
+    <div class="spacer"></div>
+    <div class="hint">Drag = pan &middot; Wheel = zoom &middot; Click = marker &middot; Right-click = remove &middot; F = fit &middot; H = panel &middot; 1&ndash;0 = map</div>
+    <div class="spacer"></div>
+    <button id="zOut" class="zbtn" title="Zoom out">&minus;</button>
+    <span id="zoomLbl">100%</span>
+    <button id="zIn" class="zbtn" title="Zoom in">+</button>
+    <button id="fitBtn" class="zbtn" title="Fit view (F)">Fit</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ============================================================================
+   CS2 Radar - static map viewer.
+   World <-> radar image transform uses the boltobserv metadata
+   (scale = world units per px, offsetX/offsetY = world origin offset from the
+   left/bottom edge of a 1024 px coordinate space):
+
+       ix = (wx + offsetX) / scale            (in 1024-space)
+       iy = 1024 - (wy + offsetY) / scale
+
+   the real PNGs are 2048x2048, so image px = value * (naturalSize / 1024).
+
+   Live-ready: window.setPlayerDot(worldX, worldY, yawDeg) / clearPlayerDot()
+   (feed it later from CS2 Game State Integration via a WebSocket relay).
+   ========================================================================== */
+
+const $ = (s) => document.querySelector(s);
+const cv = $("#cv"), ctx = cv.getContext("2d"), stage = $("#stage");
+
+const SPACE = 1024;                 // metadata coordinate space in px
+const state = {
+  maps: null, def: null, map: null,
+  player: localStorage.getItem("cs2radar.player") || "",
+  relay: localStorage.getItem("cs2radar.relay") || "",
+  markers: {},                      // map -> [{x, y}] (world units)
+  playerDot: null,                  // {x, y, yaw}
+  panel: true,
+};
+try { state.markers = JSON.parse(localStorage.getItem("cs2radar.markers") || "{}"); } catch (_) {}
+
+const view = { x: 0, y: 0, z: 1, cw: 0, ch: 0, dpr: 1, fit: 1 };
+const img = new Image();
+let imgState = "idle";              // idle | loading | ok | error
+
+// ---------------------------------------------------------------- helpers --
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const meta = () => state.maps.maps[state.map];
+const imgW = () => (imgState === "ok" ? img.naturalWidth  : SPACE);
+const imgH = () => (imgState === "ok" ? img.naturalHeight : SPACE);
+const kx = () => imgW() / SPACE, ky = () => imgH() / SPACE;
+
+function worldToImg(wx, wy) {
+  const m = meta();
+  return { x: (wx + m.offsetX) / m.scale * kx(),
+           y: (SPACE - (wy + m.offsetY) / m.scale) * ky() };
+}
+function imgToWorld(ix, iy) {
+  const m = meta();
+  const px = ix / kx(), py = iy / ky();
+  return { x: px * m.scale - m.offsetX,
+           y: (SPACE - py) * m.scale - m.offsetY };
+}
+const scrToImg = (sx, sy) => ({ x: (sx - view.x) / view.z, y: (sy - view.y) / view.z });
+const imgToScr = (ix, iy) => ({ x: ix * view.z + view.x,  y: iy * view.z + view.y });
+
+let raf = 0;
+function requestRender() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); }
+
+// ------------------------------------------------------------------- view --
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const r = stage.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
+  view.dpr = dpr; view.cw = r.width; view.ch = r.height;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  cv.style.width = w + "px"; cv.style.height = h + "px";
+  requestRender();
+}
+function fitView() {
+  if (!state.map || !view.cw) return;
+  const W = imgW(), H = imgH(), pad = 26;
+  const z = Math.min((view.cw - pad * 2) / W, (view.ch - pad * 2) / H);
+  view.fit = z; view.z = z;
+  view.x = (view.cw - W * z) / 2;
+  view.y = (view.ch - H * z) / 2;
+  requestRender();
+}
+function zoomAt(sx, sy, f) {
+  const before = scrToImg(sx, sy);
+  view.z = clamp(view.z * f, view.fit * 0.25, 12);
+  view.x = sx - before.x * view.z;
+  view.y = sy - before.y * view.z;
+  requestRender();
+}
+
+// ----------------------------------------------------------------- render --
+function render() {
+  if (!state.map) return;
+  ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  ctx.fillStyle = "#0b0d10";
+  ctx.fillRect(0, 0, view.cw, view.ch);
+
+  const W = imgW(), H = imgH();
+
+  // map image
+  ctx.save();
+  ctx.translate(view.x, view.y);
+  ctx.scale(view.z, view.z);
+  if (imgState === "ok") {
+    ctx.imageSmoothingEnabled = view.z < 1;   // crisp when zoomed in
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, W, H);
+  }
+  ctx.restore();
+
+  if (imgState !== "ok") {
+    const tl = imgToScr(0, 0), br = imgToScr(W, H);
+    ctx.save();
+    if (imgState === "error") {
+      ctx.setLineDash([6, 6]);
+      ctx.strokeStyle = "#39424f"; ctx.lineWidth = 1.5;
+      ctx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+      ctx.fillStyle = "#8b95a5"; ctx.font = "14px system-ui"; ctx.textAlign = "center";
+      ctx.fillText("Drop " + meta().image + " next to index.html", (tl.x + br.x) / 2, (tl.y + br.y) / 2);
+    } else {
+      ctx.fillStyle = "#8b95a5"; ctx.font = "13px system-ui"; ctx.textAlign = "center";
+      ctx.fillText("Loading map ...", (tl.x + br.x) / 2, (tl.y + br.y) / 2);
+    }
+    ctx.restore();
+  }
+
+  // markers (screen space so size stays constant)
+  const list = state.markers[state.map] || [];
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  list.forEach((mk, i) => {
+    const ip = worldToImg(mk.x, mk.y), p = imgToScr(ip.x, ip.y);
+    if (p.x < -30 || p.y < -30 || p.x > view.cw + 30 || p.y > view.ch + 30) return;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
+    ctx.fillStyle = "#ff9f43"; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = "#101317"; ctx.stroke();
+    ctx.fillStyle = "#141414"; ctx.font = "700 11px system-ui";
+    ctx.fillText(String(i + 1), p.x, p.y + 0.5);
+  });
+
+  // ---- live players + bomb (relay data) --------------------------------
+  const L = live.data;
+  if (L && Array.isArray(L.players) && (!L.map || L.map === state.map)) {
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    for (const p of L.players) {
+      const col = TEAM[p.team] || "#c8d1dc";
+      const ip = worldToImg(p.x, p.y), s = imgToScr(ip.x, ip.y);
+      if (s.x < -40 || s.y < -40 || s.x > view.cw + 40 || s.y > view.ch + 40) continue;
+      const isYou = (L.you && p.id === L.you) ||
+                    (state.player !== "" && p.name &&
+                     p.name.toLowerCase() === state.player.toLowerCase());
+      if (!p.alive) {
+        ctx.strokeStyle = "rgba(200,209,220,.5)"; ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(s.x - 4, s.y - 4); ctx.lineTo(s.x + 4, s.y + 4);
+        ctx.moveTo(s.x + 4, s.y - 4); ctx.lineTo(s.x - 4, s.y + 4);
+        ctx.stroke();
+      } else {
+        const a = ((90 - (p.yaw || 0)) * Math.PI) / 180; // Source yaw -> screen (0 = up, clockwise)
+        ctx.beginPath(); ctx.moveTo(s.x, s.y);
+        ctx.arc(s.x, s.y, 22, -Math.PI / 2 + a - 0.42, -Math.PI / 2 + a + 0.42);
+        ctx.closePath(); ctx.fillStyle = col + "38"; ctx.fill();
+        ctx.beginPath(); ctx.arc(s.x, s.y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = col; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = "#101317"; ctx.stroke();
+      }
+      if (isYou) {
+        ctx.beginPath(); ctx.arc(s.x, s.y, 10, 0, Math.PI * 2);
+        ctx.lineWidth = 2; ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.stroke();
+      }
+      if (p.hasBomb && p.alive) {
+        ctx.fillStyle = "#ff9f43";
+        ctx.fillRect(s.x + 9, s.y - 6.5, 21, 13);      // right of the dot, clear of the name
+        ctx.fillStyle = "#141414"; ctx.font = "800 9px system-ui";
+        ctx.fillText("C4", s.x + 19.5, s.y - 0.5);
+      }
+      if (p.name) {
+        ctx.font = "600 11px system-ui";
+        ctx.fillStyle = "rgba(0,0,0,.6)";
+        ctx.fillText(p.name, s.x + 1, s.y - 14);
+        ctx.fillStyle = isYou ? "#ffffff" : "rgba(233,237,243,.92)";
+        ctx.fillText(p.name, s.x, s.y - 15);
+      }
+    }
+    const b = L.bomb;
+    if (b && typeof b.x === "number" && typeof b.y === "number") {
+      const ip = worldToImg(b.x, b.y), s = imgToScr(ip.x, ip.y);
+      const pulse = 0.5 + 0.5 * Math.sin(performance.now() / 220);
+      const done = b.state === "defused" || b.state === "exploded";
+      ctx.beginPath(); ctx.arc(s.x, s.y, 8 + pulse * 4, 0, Math.PI * 2);
+      ctx.fillStyle = done ? "rgba(53,208,127,.20)"
+                           : "rgba(255,92,92," + (0.15 + 0.25 * pulse).toFixed(2) + ")";
+      ctx.fill();
+      ctx.beginPath(); ctx.arc(s.x, s.y, 6, 0, Math.PI * 2);
+      ctx.fillStyle = b.state === "defused" ? "#35d07f"
+                    : b.state === "exploded" ? "#8b95a5" : "#ff5c5c";
+      ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = "#101317"; ctx.stroke();
+      let txt = "C4";
+      if ((b.state === "planted" || b.state === "defusing") && typeof b.timer === "number")
+        txt += " " + b.timer.toFixed(1);
+      else if (b.state === "defused") txt = "C4 DEFUSED";
+      else if (b.state === "exploded") txt = "C4 EXPLODED";
+      ctx.font = "700 12px system-ui"; ctx.fillStyle = "#ffb1b1";
+      ctx.fillText(txt, s.x, s.y - 15);
+    }
+  }
+
+  // live player dot (hook, see setPlayerDot)
+  if (state.playerDot) {
+    const ip = worldToImg(state.playerDot.x, state.playerDot.y), p = imgToScr(ip.x, ip.y);
+    const a = (state.playerDot.yaw || 0) * Math.PI / 180;   // 0 = up/north, clockwise
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.arc(p.x, p.y, 30, -Math.PI / 2 + a - 0.45, -Math.PI / 2 + a + 0.45);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(77,163,255,.22)"; ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle = "#4da3ff"; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = "#101317"; ctx.stroke();
+  }
+
+  $("#zoomLbl").textContent = Math.round(view.z / view.fit * 100) + "%";
+}
+
+// ---------------------------------------------------------------- markers --
+const saveMarkers = () => localStorage.setItem("cs2radar.markers", JSON.stringify(state.markers));
+function mapMarkers() {
+  if (!state.markers[state.map]) state.markers[state.map] = [];
+  return state.markers[state.map];
+}
+function addMarker(wx, wy) {
+  mapMarkers().push({ x: wx, y: wy });
+  saveMarkers(); renderPanel(); requestRender();
+}
+function removeMarkerAt(idx) {
+  mapMarkers().splice(idx, 1);
+  saveMarkers(); renderPanel(); requestRender();
+}
+function removeMarkerNear(sx, sy) {
+  const list = mapMarkers();
+  let best = -1, bd = 16 * 16;
+  list.forEach((mk, i) => {
+    const ip = worldToImg(mk.x, mk.y), p = imgToScr(ip.x, ip.y);
+    const d = (p.x - sx) ** 2 + (p.y - sy) ** 2;
+    if (d < bd) { bd = d; best = i; }
+  });
+  if (best >= 0) removeMarkerAt(best);
+}
+function renderPanel() {
+  const list = mapMarkers();
+  $("#mcount").textContent = list.length;
+  const box = $("#mlist");
+  box.innerHTML = "";
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">Click on the map to drop a marker.</div>';
+    return;
+  }
+  list.forEach((mk, i) => {
+    const row = document.createElement("div"); row.className = "mrow";
+    const n = document.createElement("div"); n.className = "n"; n.textContent = i + 1;
+    const c = document.createElement("div"); c.className = "c";
+    c.textContent = Math.round(mk.x) + ", " + Math.round(mk.y);
+    const del = document.createElement("button"); del.textContent = "\u2715"; del.title = "Remove";
+    del.onclick = () => removeMarkerAt(i);
+    row.append(n, c, del); box.append(row);
+  });
+}
+
+// ------------------------------------------------------------ interaction --
+let drag = null;
+cv.addEventListener("pointerdown", (e) => {
+  cv.setPointerCapture(e.pointerId);
+  drag = { sx: e.offsetX, sy: e.offsetY, vx: view.x, vy: view.y, moved: false, btn: e.button };
+});
+cv.addEventListener("pointermove", (e) => {
+  const ip = scrToImg(e.offsetX, e.offsetY);
+  const w = imgToWorld(ip.x, ip.y);
+  $("#coords").textContent = "x " + Math.round(w.x) + " , y " + Math.round(w.y) + "  (u)";
+  if (drag) {
+    const dx = e.offsetX - drag.sx, dy = e.offsetY - drag.sy;
+    if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (drag.moved) {
+      view.x = drag.vx + dx; view.y = drag.vy + dy;
+      cv.style.cursor = "grabbing";
+      requestRender();
+    }
+  }
+});
+cv.addEventListener("pointerup", (e) => {
+  if (drag && !drag.moved && drag.btn === 0) {
+    const ip = scrToImg(e.offsetX, e.offsetY);
+    const w = imgToWorld(ip.x, ip.y);
+    addMarker(w.x, w.y);
+  }
+  drag = null; cv.style.cursor = "crosshair";
+});
+cv.addEventListener("pointercancel", () => { drag = null; cv.style.cursor = "crosshair"; });
+cv.addEventListener("contextmenu", (e) => { e.preventDefault(); removeMarkerNear(e.offsetX, e.offsetY); });
+cv.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  zoomAt(e.offsetX, e.offsetY, Math.exp(-e.deltaY * 0.0015));
+}, { passive: false });
+
+addEventListener("keydown", (e) => {
+  const t = e.target.tagName;
+  if (t === "INPUT" || t === "SELECT" || t === "TEXTAREA") return;
+  if (e.key === "f" || e.key === "F") fitView();
+  if (e.key === "h" || e.key === "H") {
+    state.panel = !state.panel;
+    $("#panel").classList.toggle("hidden", !state.panel);
+  }
+  if (/^[0-9]$/.test(e.key) && state.maps) {
+    const keys = Object.keys(state.maps.maps);
+    const i = e.key === "0" ? 9 : (+e.key - 1);
+    if (keys[i]) loadMap(keys[i]);
+  }
+});
+addEventListener("resize", resize);
+
+// ------------------------------------------------------------------- live --
+// Live layer: polls a relay (see relay/relay.js) that is fed either by CS2
+// Game State Integration (spectating a match -> all players + bomb) or by a
+// custom sender (POST /state, e.g. a client/cheat). Draws players with team
+// colors, view cones, the bomb carrier (C4 badge) and the planted bomb.
+const live = { on: false, timer: null, fails: 0, data: null };
+const TEAM = { T: "#ffb84d", CT: "#4da3ff" };
+
+function liveStatus(cls, tip) {
+  const b = $("#liveBtn");
+  b.classList.remove("on", "wait", "err");
+  if (cls) b.classList.add(cls);
+  if (tip) b.title = tip;
+}
+async function pollLive() {
+  const url = (state.relay || "").replace(/\/+$/, "");
+  if (!url) { live.fails = 99; liveStatus("err", "No relay URL set (start dialog)"); requestRender(); return; }
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 1500);
+  try {
+    const r = await fetch(url + "/state", { signal: ctl.signal, cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    live.fails = 0;
+    live.data = (j && Array.isArray(j.players)) ? j : null;
+    if (live.data && live.data.map && state.maps && state.maps.maps[live.data.map] &&
+        live.data.map !== state.map) loadMap(live.data.map);
+    liveStatus(live.data ? "on" : "wait",
+      live.data ? ("Live: " + live.data.players.length + " players on " + live.data.map +
+                   " (source " + (live.data.source || "?") + ", age " +
+                   (live.data.age != null ? live.data.age.toFixed(1) : "?") + "s)")
+                : "Relay online, waiting for match data");
+  } catch (e) {
+    live.fails++;
+    live.data = null;
+    liveStatus(live.fails > 2 ? "err" : "wait", "Relay not reachable: " + url);
+  } finally { clearTimeout(to); }
+  requestRender();
+}
+function schedulePoll() {
+  clearTimeout(live.timer);
+  live.timer = setTimeout(() => {
+    pollLive().finally(() => { if (live.on) schedulePoll(); });
+  }, 300);
+}
+function setLive(on) {
+  live.on = on;
+  clearTimeout(live.timer); live.timer = null;
+  if (on) {
+    liveStatus("wait", "Connecting ...");
+    pollLive().finally(() => { if (live.on) schedulePoll(); });
+  } else {
+    live.data = null; live.fails = 0;
+    liveStatus(null, "Connect / disconnect live relay");
+    requestRender();
+  }
+}
+$("#liveBtn").onclick = () => setLive(!live.on);
+
+// ------------------------------------------------------------------- maps --
+function loadMap(name) {
+  state.map = name;
+  state.playerDot = null;
+  localStorage.setItem("cs2radar.map", name);
+  $("#mapSel").value = name;
+  $("#mapIn").value = name;
+  imgState = "loading";
+  img.onload = () => { imgState = "ok"; fitView(); };
+  img.onerror = () => { imgState = "error"; fitView(); };
+  img.src = meta().image;
+  fitView();                     // provisional (1024 space), refit after load
+  renderPanel();
+}
+
+// -------------------------------------------------------------------- UI ---
+function openRadar() {
+  const nm = ($("#nameIn").value || "").trim() || "Player";
+  state.player = nm;
+  localStorage.setItem("cs2radar.player", nm);
+  state.relay = ($("#relayIn").value || "").trim().replace(/\/+$/, "");
+  localStorage.setItem("cs2radar.relay", state.relay);
+  $("#nameChip").textContent = nm;
+  $("#start").classList.add("hidden");
+  loadMap($("#mapIn").value);
+  fitView();
+}
+$("#openBtn").onclick = openRadar;
+$("#nameIn").addEventListener("keydown", (e) => { if (e.key === "Enter") openRadar(); });
+$("#changeBtn").onclick = () => {
+  $("#start").classList.remove("hidden");
+  $("#nameIn").value = state.player;
+  $("#nameIn").focus(); $("#nameIn").select();
+};
+$("#mapSel").onchange = () => loadMap($("#mapSel").value);
+$("#zIn").onclick = () => zoomAt(view.cw / 2, view.ch / 2, 1.25);
+$("#zOut").onclick = () => zoomAt(view.cw / 2, view.ch / 2, 0.8);
+$("#fitBtn").onclick = fitView;
+$("#clearBtn").onclick = () => { state.markers[state.map] = []; saveMarkers(); renderPanel(); requestRender(); };
+
+// --------------------------------------------------------------- live hook --
+window.setPlayerDot = (x, y, yawDeg) => { state.playerDot = { x, y, yaw: yawDeg || 0 }; requestRender(); };
+window.clearPlayerDot = () => { state.playerDot = null; requestRender(); };
+window.cs2radar = { state, live, loadMap, fitView, addMarker, worldToImg, imgToWorld };
+
+// ------------------------------------------------------------------- init --
+async function init() {
+  try {
+    const r = await fetch("maps.json", { cache: "no-cache" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    state.maps = j;
+    state.def = j.default;
+  } catch (err) {
+    $("#startErr").textContent = "Could not load maps.json (" + err.message + ")";
+    return;
+  }
+  const keys = Object.keys(state.maps.maps);
+  const fill = (sel) => {
+    sel.innerHTML = "";
+    for (const k of keys) {
+      const o = document.createElement("option");
+      o.value = k;
+      o.textContent = state.maps.maps[k].label || k;
+      sel.append(o);
+    }
+  };
+  fill($("#mapSel")); fill($("#mapIn"));
+
+  const last = localStorage.getItem("cs2radar.map");
+  const start = (last && state.maps.maps[last]) ? last : (state.maps.default || keys[0]);
+  $("#mapIn").value = start; $("#mapSel").value = start;
+  if (state.player) { $("#nameIn").value = state.player; $("#nameChip").textContent = state.player; }
+
+  resize();
+  loadMap(start);              // something behind the overlay right away
+  renderPanel();
+
+  // Live relay (optional): ?relay=<url> connects, ?name=<n> opens right away.
+  $("#relayIn").value = state.relay;
+  const qp = new URLSearchParams(location.search);
+  if (qp.get("relay")) {
+    state.relay = qp.get("relay").replace(/\/+$/, "");
+    $("#relayIn").value = state.relay;
+    localStorage.setItem("cs2radar.relay", state.relay);
+  }
+  if (qp.get("name")) $("#nameIn").value = qp.get("name");
+  if (qp.get("relay")) setLive(true);
+  if (qp.get("name") || qp.get("auto") === "1") openRadar();
+  else $("#nameIn").focus();
+}
+init();
+</script>
+</body>
+</html>

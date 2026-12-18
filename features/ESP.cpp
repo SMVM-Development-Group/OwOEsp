@@ -4,6 +4,7 @@
 #include "Weapons.h"
 #include "RadarMap.h"
 #include "../core/Globals.h"
+#include "../ui/Icons.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
@@ -77,14 +78,18 @@ namespace {
 
 #ifdef _WIN32
     const char* EmbeddedSvg(const char* svgName, DWORD& outSize) {
-        // rc.exe schreibt String-Namen GROSS ("AK47.SVG"), FindResource ist
-        // case-sensitiv — darum Lookup immer in Uppercase.
-        char upper[64];
+        // rc.exe (v145) speichert String-Namen INKLUSIVE der Anfuehrungszeichen
+        // und in GROSSSCHRIFT → gespeichert wird "\"AK47.SVG\""; der Lookup
+        // braucht deshalb genau diese Form (verifiziert per EnumResourceNames).
+        char key[80];
         size_t n = strlen(svgName);
-        if (n == 0 || n >= sizeof(upper)) return nullptr;
-        for (size_t i = 0; i <= n; i++)
-            upper[i] = (char)toupper((unsigned char)svgName[i]);
-        HRSRC hRes = FindResourceA(nullptr, upper, MAKEINTRESOURCEA(10)); // RT_RCDATA
+        if (n == 0 || n + 3 > sizeof(key)) return nullptr;
+        key[0] = '"';
+        for (size_t i = 0; i < n; i++)
+            key[1 + i] = (char)toupper((unsigned char)svgName[i]);
+        key[1 + n] = '"';
+        key[2 + n] = '\0';
+        HRSRC hRes = FindResourceA(nullptr, key, MAKEINTRESOURCEA(10)); // RT_RCDATA
         if (!hRes) return nullptr;
         HGLOBAL hGlob = LoadResource(nullptr, hRes);
         if (!hGlob) return nullptr;
@@ -287,6 +292,24 @@ namespace {
         r = (int)(col & 0xFF);
         g = (int)((col >> 8) & 0xFF);
         b = (int)((col >> 16) & 0xFF);
+    }
+
+    // ── HUD.css Design-Tokens ──────────────────────────────────────────────
+    // Panel #19191C + 1px #333337, Text #E5E5E8, Sub #99999F, Micro #727278,
+    // Track #353538. Der Akzent folgt der Menü-Farbe (Default #E45C69).
+    constexpr ImU32 kHudPanel    = IM_COL32(0x19, 0x19, 0x1C, 255);
+    constexpr ImU32 kHudBorder   = IM_COL32(0x33, 0x33, 0x37, 255);
+    constexpr ImU32 kHudText     = IM_COL32(0xE5, 0xE5, 0xE8, 255);
+    constexpr ImU32 kHudSub      = IM_COL32(0x99, 0x99, 0x9F, 255);
+    constexpr ImU32 kHudMicro    = IM_COL32(0x72, 0x72, 0x78, 255);
+    constexpr ImU32 kHudTrack    = IM_COL32(0x35, 0x35, 0x38, 255);
+    constexpr ImU32 kHudDanger   = IM_COL32(0x57, 0x30, 0x38, 255);
+    constexpr ImU32 kHudRing     = IM_COL32(0x38, 0x38, 0x3C, 255);
+
+    inline ImU32 HudAccent() {
+        const float* a = g_cfg.menuAccent;
+        return IM_COL32((int)(a[0] * 255.f), (int)(a[1] * 255.f),
+                        (int)(a[2] * 255.f), 255);
     }
 } // namespace
 
@@ -555,16 +578,37 @@ void DrawESP(const GameCache& cache, int scrW, int scrH) {
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
     if (g_cfg.testEsp) DrawTestESP(draw, scrW, scrH);
 
-    // Einheitliche dezentrale Watermark-Pille oben links
+    // ── Watermark-Pille (HUD.css "Glutenium | FPS"): 220x34 r17, Akzentbalken
+    // 3x8, Brand 12/600, Divider 1x14, FPS 12/500 + Einheit 11/400.
     {
-        const char* wmText = "PixelMommySense";
-        float wmW = ImGui::GetFont()->CalcTextSizeA(11.f, FLT_MAX, 0.f, wmText).x;
-        draw->AddRectFilled(ImVec2(10.f, 10.f), ImVec2(10.f + wmW + 14.f, 26.f), IM_COL32(14, 16, 22, 190), 4.f);
-        draw->AddRect(ImVec2(9.f, 9.f), ImVec2(10.f + wmW + 15.f, 27.f), IM_COL32(0, 0, 0, 140), 4.f, 0, 1.2f);
-        draw->AddRect(ImVec2(10.f, 10.f), ImVec2(10.f + wmW + 14.f, 26.f), IM_COL32(65, 75, 95, 160), 4.f, 0, 1.0f);
-        if (g_cfg.espShadow)
-            draw->AddText(nullptr, 11.f, ImVec2(17.f + 1.f, 12.f + 1.f), IM_COL32(0, 0, 0, 180), wmText);
-        draw->AddText(nullptr, 11.f, ImVec2(17.f, 12.f), IM_COL32(160, 180, 240, 220), wmText);
+        ImFont* f = ImGui::GetFont();
+        const ImU32 accent = HudAccent();
+        const float x = 12.f, y = 12.f, w = 220.f, h = 34.f;
+        const char* brand = "PixelMommySense";
+        const float brandSize = 12.f, brandX = x + 29.f, brandY = y + 10.f;
+        const float brandW = f->CalcTextSizeA(brandSize, FLT_MAX, 0.f, brand).x;
+
+        draw->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), kHudPanel, 17.f);
+        draw->AddRect(ImVec2(x, y), ImVec2(x + w, y + h), kHudBorder, 17.f, 0, 1.f);
+        draw->AddRectFilled(ImVec2(x + 14.f, y + 13.f), ImVec2(x + 17.f, y + 21.f), accent, 1.f);
+        draw->AddText(f, brandSize, ImVec2(brandX, brandY), kHudText, brand);
+
+        const float divX = brandX + brandW + 23.f;
+        draw->AddRectFilled(ImVec2(divX, y + 10.f), ImVec2(divX + 1.f, y + 24.f), kHudBorder);
+
+        const float fps = ImGui::GetIO().Framerate > 0.f ? ImGui::GetIO().Framerate : 0.f;
+        char num[16];
+        snprintf(num, sizeof(num), "%d", (int)(fps + 0.5f));
+        const float numX = divX + 16.f;
+        draw->AddText(f, 12.f, ImVec2(numX, y + 10.f), kHudText, num);
+        const float numW = f->CalcTextSizeA(12.f, FLT_MAX, 0.f, num).x;
+        draw->AddText(f, 11.f, ImVec2(numX + numW + 10.f, y + 11.f), kHudSub, "fps");
+
+        // Mini-Diagramm rechts (16x16, drei Akzentbalken wie das CSS-Glyph).
+        const float gx = x + w - 30.f, gy = y + 9.f;
+        draw->AddRectFilled(ImVec2(gx + 1.f, gy + 9.f), ImVec2(gx + 3.f, gy + 16.f), accent, 1.f);
+        draw->AddRectFilled(ImVec2(gx + 6.f, gy + 4.f), ImVec2(gx + 8.f, gy + 16.f), accent, 1.f);
+        draw->AddRectFilled(ImVec2(gx + 11.f, gy + 7.f), ImVec2(gx + 13.f, gy + 16.f), accent, 1.f);
     }
 
     if (!g_cfg.enabled || !cache.valid || cache.playerCount==0) return;
@@ -855,7 +899,7 @@ void DrawESP(const GameCache& cache, int scrW, int scrH) {
     }
 }
 
-// ── Bombtimer — mit Defuse-Kit-Erkennung ─────────────────────────────────────
+// ── Bombtimer — HUD.css "Bomb · Countdown" / "Defusing" / "Too late" ───────
 void DrawBombTimer(const BombData& bomb, int scrW, int scrH) {
     if (!bomb.active) return;
     float remaining;
@@ -864,54 +908,19 @@ void DrawBombTimer(const BombData& bomb, int scrW, int scrH) {
     else remaining = bomb.wallTimer > 0.f ? bomb.wallTimer : 40.f;
     if (remaining < 0.f) remaining = 0.f;
 
-    // Hoehe dynamisch: extra Zeile wenn defused
-    const float panelW = 270.f, pad = 18.f;
-    float panelH = bomb.beingDefused ? 180.f : 152.f;
+    // Panel: 300x88, #19191C + 1px #333337, r5.
+    const float panelW = 300.f, panelH = 88.f, pad = 18.f;
     float x = (g_cfg.bombTimerHAlign == 0) ? pad : (g_cfg.bombTimerHAlign == 2) ? (float)scrW - panelW - pad : (scrW - panelW) * 0.5f;
     float y = (g_cfg.bombTimerVAlign == 0) ? scrH * 0.15f : (g_cfg.bombTimerVAlign == 2) ? (float)scrH - panelH - pad : (scrH - panelH) * 0.5f;
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImU32 accent = HudAccent();
 
-    // Einheitlicher Panel-Hintergrund + dunkle Outline
-    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + panelW, y + panelH), IM_COL32(14, 16, 22, 230), 8.f);
-    dl->AddRect(ImVec2(x - 1.f, y - 1.f), ImVec2(x + panelW + 1.f, y + panelH + 1.f), IM_COL32(0, 0, 0, 160), 8.f, 0, 1.5f);
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + panelW, y + panelH), kHudPanel, 5.f);
+    dl->AddRect(ImVec2(x, y), ImVec2(x + panelW, y + panelH), kHudBorder, 5.f, 0, 1.f);
 
-    ImU32 borderCol = IM_COL32(65, 75, 95, 180);
-    if (remaining < 5.f) borderCol = IM_COL32(240, 69, 79, 230);
-    else if (remaining < 10.f) borderCol = IM_COL32(240, 181, 61, 210);
-    dl->AddRect(ImVec2(x, y), ImVec2(x + panelW, y + panelH), borderCol, 8.f, 0, 1.0f);
-
-    bool siteA = bomb.bombSite == 0;
-    ImU32 siteAccent = siteA ? IM_COL32(110, 220, 120, 240) : IM_COL32(245, 180, 60, 240);
-    dl->AddRectFilled(ImVec2(x + 16.f, y), ImVec2(x + panelW - 16.f, y + 2.5f), siteAccent, 1.f);
-
-    const char* siteStr = siteA ? "BOMB  A" : "BOMB  B";
-    float siteW = ImGui::GetFont()->CalcTextSizeA(15.f, FLT_MAX, 0.f, siteStr).x;
-    float siteX = x + (panelW - siteW) * 0.5f;
-    if (g_cfg.espShadow)
-        dl->AddText(nullptr, 15.f, ImVec2(siteX + 1.f, y + 8.f + 1.f), kEspShadow, siteStr);
-    dl->AddText(nullptr, 15.f, ImVec2(siteX, y + 8.f), siteAccent, siteStr);
-
-    char timerStr[16];
-    int mins = (int)(remaining / 60.f);
-    int secs = (int)remaining % 60;
-    snprintf(timerStr, sizeof(timerStr), "%02d:%02d", mins, secs);
-
-    ImU32 timerCol = IM_COL32(235, 240, 250, 255);
-    if (remaining < 5.f) timerCol = IM_COL32(245, 70, 80, 255);
-    else if (remaining < 10.f) timerCol = IM_COL32(245, 185, 65, 255);
-
-    float timerW = ImGui::GetFont()->CalcTextSizeA(36.f, FLT_MAX, 0.f, timerStr).x;
-    float timerX = x + (panelW - timerW) * 0.5f;
-    if (g_cfg.espShadow)
-        dl->AddText(nullptr, 36.f, ImVec2(timerX + 1.5f, y + 28.f + 1.5f), kEspShadow, timerStr);
-    dl->AddText(nullptr, 36.f, ImVec2(timerX, y + 28.f), timerCol, timerStr);
-
-    float bX = x + 18.f, bY = y + 78.f, bW = panelW - 36.f, bH = 6.f;
-
-    // ── Defuse: Haupt-Balken wird zum Defuse-Fortschritt (läuft runter) ─────
-    // Restzeit bevorzugt aus Spiel-Daten (Countdown−curtime); Fallback per
-    // Wanduhr seit Defuse-Beginn, damit der Balken auch bei kurzen
-    // Lese-Aussetzern IMMER sichtbar runterläuft.
+    // ── Defuse: Restzeit bevorzugt aus Spiel-Daten (Countdown−curtime);
+    // Fallback per Wanduhr seit Defuse-Beginn, damit der Ring auch bei kurzen
+    // Lese-Aussetzern IMMER sauber runterläuft.
     static bool  s_defWasActive = false;
     static DWORD s_defStartMs   = 0;
     const DWORD  nowMs    = GetTickCount();
@@ -930,70 +939,77 @@ void DrawBombTimer(const BombData& bomb, int scrW, int scrH) {
         s_defWasActive = false;
     }
 
-    // Defuse aktiv → Balken zeigt Defuse-Fortschritt (voll → komplett leer,
-    // leer genau beim fertigen Defuse). Sonst ganz normal die Bombenzeit.
-    float frac = defusing ? ImClamp(defRem / defLen, 0.f, 1.f)
-                          : ImClamp(remaining / bomb.timerLength, 0.f, 1.f);
+    const float frac = defusing
+        ? ImClamp(defRem / defLen, 0.f, 1.f)
+        : ImClamp(remaining / (bomb.timerLength > 1.f ? bomb.timerLength : 40.f), 0.f, 1.f);
+    const bool tooLate = defusing && defRem > remaining;
 
-    // Progress Bar Track mit Outline
-    dl->AddRectFilled(ImVec2(bX, bY), ImVec2(bX + bW, bY + bH), IM_COL32(10, 11, 15, 230), 3.f);
-    dl->AddRect(ImVec2(bX - 1.f, bY - 1.f), ImVec2(bX + bW + 1.f, bY + bH + 1.f), IM_COL32(0, 0, 0, 140), 3.f, 0, 1.0f);
+    char bombStr[16];
+    snprintf(bombStr, sizeof(bombStr), "%.0f s", remaining);
+    char defStr[16];
+    snprintf(defStr, sizeof(defStr), "%.1f s", defRem);
 
-    ImU32 barFill;
-    if (defusing) {
-        // Kit-Blau / No-Kit-Orange wie bisher am Defuse-Balken
-        barFill = bomb.defuserHasKit ? IM_COL32(80, 190, 255, 235) : IM_COL32(255, 175, 45, 235);
+    if (!defusing) {
+        // ── Countdown ──────────────────────────────────────────────────────
+        // Bomben-Glyph 24px bei 7%/25.57% (HUD.css "Bomb icon").
+        ui::icons::Draw(dl, ui::icons::Bomb, ImVec2(x + 33.f, y + 36.f), 24.f,
+                        IM_COL32(0xE4, 0xE4, 0xE7, 255));
+        const float bigSize = 25.f;
+        const float bigW = ImGui::GetFont()->CalcTextSizeA(bigSize, FLT_MAX, 0.f, bombStr).x;
+
+        dl->AddText(nullptr, 10.f, ImVec2(x + 59.f, y + 16.f), kHudSub, "BOMBE GELEGT");
+        const char* site = bomb.bombSite == 0 ? "A" : "B";
+        const float siteW = ImGui::GetFont()->CalcTextSizeA(12.f, FLT_MAX, 0.f, site).x;
+        dl->AddText(nullptr, 12.f, ImVec2(x + panelW - 16.f - siteW, y + 15.f), accent, site);
+        dl->AddText(nullptr, bigSize, ImVec2(x + 59.f, y + 33.f), kHudText, bombStr);
+        dl->AddText(nullptr, 10.f, ImVec2(x + 59.f + bigW + 10.f, y + 46.f), kHudSub,
+                    "bis zur Explosion");
+
+        const bool canKit = remaining > 5.f;
+        dl->AddText(nullptr, 8.f, ImVec2(x + panelW - 16.f - 33.f, y + 62.f),
+                    canKit ? kHudMicro : accent, canKit ? "KIT OK" : "KEIN KIT");
+
+        dl->AddRectFilled(ImVec2(x + 16.f, y + 73.f),
+                          ImVec2(x + 16.f + 268.f, y + 76.f), kHudTrack, 1.f);
+        if (frac > 0.005f)
+            dl->AddRectFilled(ImVec2(x + 16.f, y + 73.f),
+                              ImVec2(x + 16.f + 268.f * frac, y + 76.f), accent, 1.f);
     } else {
-        barFill = IM_COL32(110, 220, 120, 235);
-        if (remaining < 5.f) barFill = IM_COL32(245, 70, 80, 235);
-        else if (remaining < 10.f) barFill = IM_COL32(245, 185, 65, 235);
-    }
-    if (frac > 0.005f)
-        dl->AddRectFilled(ImVec2(bX, bY), ImVec2(bX + bW * frac, bY + bH), barFill, 3.f);
+        // ── Defusing / Too late ────────────────────────────────────────────
+        dl->AddText(nullptr, 10.f, ImVec2(x + 16.f, y + 19.f),
+                    tooLate ? accent : kHudSub, tooLate ? "ZU SPÄT" : "BOMBE");
+        dl->AddText(nullptr, 19.f, ImVec2(x + 16.f, y + 39.f), kHudText, bombStr);
 
-    bool canKit = remaining > 5.f, canNoKit = remaining > 10.f;
-    float infoY = bY + 14.f;
-    char kitStr[24], nokitStr[24];
-    snprintf(kitStr, sizeof(kitStr), "Kit: %s", canKit ? "YES" : "NO");
-    snprintf(nokitStr, sizeof(nokitStr), "NoKit: %s", canNoKit ? "YES" : "NO");
+        // Ring 48px, 2px #38383C; Bogen = Defuse-Fortschritt in Akzent.
+        const ImVec2 rc(x + 150.f, y + 42.f);
+        const float rr = 22.f;
+        dl->AddCircle(rc, rr, tooLate ? kHudDanger : kHudRing, 32, 2.f);
+        if (!tooLate && frac > 0.003f) {
+            dl->PathArcTo(rc, rr, -1.5707963f, -1.5707963f + 6.2831853f * frac, 32);
+            dl->PathStroke(accent, 0, 2.f);
+        }
+        // Glyph im Ring: Schere (Defuse) / Stern (zu spät).
+        if (tooLate) {
+            ui::icons::Draw(dl, ui::icons::Bomb, rc, 17.f, accent);
+        } else {
+            ui::icons::Draw(dl, ui::icons::Scissors, rc, 17.f,
+                            IM_COL32(0xE4, 0xE4, 0xE7, 255));
+        }
 
-    ImU32 kitCol = canKit ? IM_COL32(110, 220, 120, 255) : IM_COL32(245, 70, 80, 255);
-    ImU32 nokitCol = canNoKit ? IM_COL32(110, 220, 120, 255) : IM_COL32(245, 70, 80, 255);
-    float kW = ImGui::GetFont()->CalcTextSizeA(kEspLabel, FLT_MAX, 0.f, kitStr).x;
-    float nW = ImGui::GetFont()->CalcTextSizeA(kEspLabel, FLT_MAX, 0.f, nokitStr).x;
-    float gap = 20.f, rowW = kW + gap + nW, rX = x + (panelW - rowW) * 0.5f;
+        dl->AddText(nullptr, 10.f, ImVec2(x + 211.f, y + 19.f), kHudSub, "DEFUSE");
+        dl->AddText(nullptr, 19.f, ImVec2(x + 211.f, y + 39.f),
+                    tooLate ? kHudMicro : kHudText, defStr);
 
-    if (g_cfg.espShadow) {
-        dl->AddText(nullptr, kEspLabel, ImVec2(rX + 1.f, infoY + 1.f), kEspShadow, kitStr);
-        dl->AddText(nullptr, kEspLabel, ImVec2(rX + kW + gap + 1.f, infoY + 1.f), kEspShadow, nokitStr);
-    }
-    dl->AddText(nullptr, kEspLabel, ImVec2(rX, infoY), kitCol, kitStr);
-    dl->AddText(nullptr, kEspLabel, ImVec2(rX + kW + gap, infoY), nokitCol, nokitStr);
+        const char* kitTxt = "OHNE KIT";
+        if (bomb.defuserKnown) kitTxt = bomb.defuserHasKit ? "MIT KIT" : "OHNE KIT";
+        else if (bomb.defuseLength > 0.5f)
+            kitTxt = bomb.defuseLength < 7.5f ? "MIT KIT" : "OHNE KIT";
+        else if (bomb.defuserHasKit) kitTxt = "MIT KIT";
 
-    if (defusing) {
-        const char* kitTxt = "?";
-        if (bomb.defuserKnown) kitTxt = bomb.defuserHasKit ? "KIT" : "NO KIT";
-        else if (bomb.defuseLength > 0.5f) kitTxt = bomb.defuseLength < 7.5f ? "KIT" : "NO KIT";
-
-        char defStr[64];
-        snprintf(defStr, sizeof(defStr), "DEFUSING %.1fs [%s]", defRem, kitTxt);
-        float dW = ImGui::GetFont()->CalcTextSizeA(kEspLabel, FLT_MAX, 0.f, defStr).x;
-        float defX = x + (panelW - dW) * 0.5f;
-        if (g_cfg.espShadow)
-            dl->AddText(nullptr, kEspLabel, ImVec2(defX + 1.f, infoY + 18.f + 1.f), kEspShadow, defStr);
-        dl->AddText(nullptr, kEspLabel, ImVec2(defX, infoY + 18.f), IM_COL32(255, 215, 60, 255), defStr);
-
-        // Kann er vor der Explosion fertig werden? (Der Defuse-Balken ist der
-        // obere Haupt-Balken — läuft bis komplett leer, leer = defused.)
-        bool willSucceed = defRem < remaining;
-        const char* resTxt = willSucceed ? "WILL DEFUSE" : "WILL FAIL";
-        ImU32 resCol = willSucceed ? IM_COL32(110, 220, 120, 255) : IM_COL32(245, 70, 80, 255);
-        float rw = ImGui::GetFont()->CalcTextSizeA(11.f, FLT_MAX, 0.f, resTxt).x;
-        float resX = x + (panelW - rw) * 0.5f;
-        float resY = infoY + 38.f;
-        if (g_cfg.espShadow)
-            dl->AddText(nullptr, 11.f, ImVec2(resX + 1.f, resY + 1.f), kEspShadow, resTxt);
-        dl->AddText(nullptr, 11.f, ImVec2(resX, resY), resCol, resTxt);
+        const char* microTxt = tooLate ? "KEINE ZEIT" : kitTxt;
+        const float microW = ImGui::GetFont()->CalcTextSizeA(8.f, FLT_MAX, 0.f, microTxt).x;
+        dl->AddText(nullptr, 8.f, ImVec2(rc.x - microW * 0.5f, y + 73.f),
+                    tooLate ? accent : kHudMicro, microTxt);
     }
 }
 
@@ -1067,25 +1083,27 @@ void DrawItemESP(const GroundCache& ground, const GameCache* cache, int scrW, in
         float iconW = (texInfo && texInfo->srv && texInfo->h > 0)
             ? (iconH * ((float)texInfo->w / (float)texInfo->h)) : 20.f;
 
-        float nameW = EspTextW(it.name, kEspLabel);
-        float distW = distTxt[0] ? EspTextW(distTxt, kEspLabel) : 0.f;
-        float pillW = iconW + nameW + 20.f + (distW > 0.f ? distW + 6.f : 0.f);
+        float nameW = EspTextW(it.name, 11.f);
+        float distW = distTxt[0] ? EspTextW(distTxt, 10.f) : 0.f;
+        const float barX = 9.f, barW = 3.f, barH = 8.f;
+        float pillW = barX + barW + 8.f + iconW + 7.f + nameW + 10.f + (distW > 0.f ? distW + 8.f : 0.f);
         float pillH = 24.f;
         float liftY = (1.f - a) * -6.f;   // Einschweb-Offset
 
         float px = it.screen.x - pillW * 0.5f;
         float py = it.screen.y - pillH * 0.5f + liftY;
 
-        // Pill: dunkler Body + schwarze Outline + pulsierende Akzentkante
+        // HUD.css Pillen-Sprache: #19191C + 1px #333337, r5, Akzentbalken links.
         draw->AddRectFilled(ImVec2(px, py), ImVec2(px + pillW, py + pillH),
-                            IM_COL32(14, 16, 22, (int)(230 * a)), 6.f);
-        draw->AddRect(ImVec2(px - 1.f, py - 1.f), ImVec2(px + pillW + 1.f, py + pillH + 1.f),
-                      IM_COL32(0, 0, 0, (int)(170 * a)), 6.f, 0, 1.5f);
+                            WithAlpha(kHudPanel, (int)(230 * a)), 5.f);
         draw->AddRect(ImVec2(px, py), ImVec2(px + pillW, py + pillH),
-                      accentCol, 6.f, 0, 1.2f);
+                      WithAlpha(kHudBorder, (int)(255 * a)), 5.f, 0, 1.f);
+        draw->AddRectFilled(ImVec2(px + barX, py + (pillH - barH) * 0.5f),
+                            ImVec2(px + barX + barW, py + (pillH + barH) * 0.5f),
+                            accentCol, 1.f);
 
         // Icon
-        float curX = px + 7.f;
+        float curX = px + barX + barW + 8.f;
         float iconY = py + (pillH - iconH) * 0.5f;
         if (texInfo && texInfo->srv) {
             draw->AddImage(ImTextureRef((ImTextureID)(uintptr_t)texInfo->srv),
@@ -1093,21 +1111,22 @@ void DrawItemESP(const GroundCache& ground, const GameCache* cache, int scrW, in
                            ImVec2(0.f, 0.f), ImVec2(1.f, 1.f),
                            IM_COL32(255, 255, 255, (int)(255 * a)));
         }
-        curX += iconW + 6.f;
+        curX += iconW + 7.f;
 
-        // Name (hell) + Distanz (Akzentfarbe, rechtsbündig)
-        float textY = py + (pillH - kEspLabel) * 0.5f - 1.f;
+        // Name (hell) + Distanz (Sub-Farbe, rechtsbündig)
+        float textY = py + (pillH - 11.f) * 0.5f - 1.f;
         if (g_cfg.espShadow)
-            draw->AddText(nullptr, kEspLabel, ImVec2(curX + 1.f, textY + 1.f),
+            draw->AddText(nullptr, 11.f, ImVec2(curX + 1.f, textY + 1.f),
                           WithAlpha(kEspShadow, (int)(180 * a)), it.name);
-        draw->AddText(nullptr, kEspLabel, ImVec2(curX, textY),
-                      WithAlpha(IM_COL32(232, 236, 246, 255), (int)(245 * a)), it.name);
+        draw->AddText(nullptr, 11.f, ImVec2(curX, textY),
+                      WithAlpha(kHudText, (int)(245 * a)), it.name);
         if (distW > 0.f) {
-            float distX = px + pillW - 7.f - distW;
+            float distX = px + pillW - 10.f - distW;
             if (g_cfg.espShadow)
-                draw->AddText(nullptr, kEspLabel, ImVec2(distX + 1.f, textY + 1.f),
+                draw->AddText(nullptr, 10.f, ImVec2(distX + 1.f, textY + 2.f),
                               WithAlpha(kEspShadow, (int)(160 * a)), distTxt);
-            draw->AddText(nullptr, kEspLabel, ImVec2(distX, textY), accentCol, distTxt);
+            draw->AddText(nullptr, 10.f, ImVec2(distX, textY + 1.f),
+                          WithAlpha(kHudSub, (int)(235 * a)), distTxt);
         }
     }
 }
@@ -1136,15 +1155,30 @@ void DrawSpecList(const GameCache& cache, int scrW) {
     if (n == 0) return;
 
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    float w = 250.f, h = 30.f + (float)n * 17.f;
+    const ImU32 accent = HudAccent();
+
+    // HUD.css "Spectator list": 236px, #19191C + 1px #333337, r5,
+    // Header 42px mit Glyph, Divider, Zeilen 31px.
+    const float w = 236.f;
+    const float rowPitch = 31.f;
+    const float h = 58.f + (float)n * rowPitch + 8.f;
     float x = (float)scrW - w - 12.f;
     float y = g_cfg.showProfiler ? 228.f : 12.f;
-    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), IM_COL32(10, 12, 16, 210), 6.f);
-    dl->AddRect(ImVec2(x, y), ImVec2(x + w, y + h), IM_COL32(90, 100, 130, 160), 6.f, 0, 1.f);
-    char title[32];
-    snprintf(title, sizeof(title), "ZUSCHAUER (%d)", n);
-    dl->AddText(nullptr, 13.f, ImVec2(x + 8, y + 7),
-                IM_COL32(140, 200, 255, 255), title);
+
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), kHudPanel, 5.f);
+    dl->AddRect(ImVec2(x, y), ImVec2(x + w, y + h), kHudBorder, 5.f, 0, 1.f);
+
+    // Header-Glyph: Auge, 16px, Akzent (HUD.css Widget-Glyph).
+    ui::icons::Draw(dl, ui::icons::Eye, ImVec2(x + 23.f, y + 22.f), 16.f, accent);
+
+    dl->AddText(nullptr, 12.f, ImVec2(x + 41.f, y + 15.f), kHudText, "Zuschauer");
+    char cnt[8];
+    snprintf(cnt, sizeof(cnt), "%d", n);
+    const float cntW = ImGui::GetFont()->CalcTextSizeA(11.f, FLT_MAX, 0.f, cnt).x;
+    dl->AddText(nullptr, 11.f, ImVec2(x + w - 16.f - cntW, y + 16.f), kHudSub, cnt);
+
+    dl->AddRectFilled(ImVec2(x, y + 42.f), ImVec2(x + w, y + 43.f), kHudBorder);
+
     for (int i = 0; i < n; i++) {
         // CS2 ObserverMode_t (a2x-Dump): 0 NONE, 1 FIXED, 2 IN_EYE, 3 CHASE,
         // 4 ROAMING, 5 DIRECTED. Legacy-Fallback 4/5 bleibt lesbar.
@@ -1157,11 +1191,18 @@ void DrawSpecList(const GameCache& cache, int scrW) {
             case 5:  mtxt = "DIR";   break;
             default: mtxt = "SPEC";  break;
         }
-        ImU32 wcol = rows[i].wteam == cache.localTeam ? IM_COL32(90, 210, 120, 235)
-                                                     : IM_COL32(240, 110, 110, 235);
-        char buf[96];
-        snprintf(buf, sizeof(buf), "%s [%s]", rows[i].watcher, mtxt);
-        dl->AddText(nullptr, 12.f, ImVec2(x + 8, y + 26 + i * 17.f), wcol, buf);
+        const float ry = y + 58.f + (float)i * rowPitch;
+        const ImU32 teamCol = rows[i].wteam == cache.localTeam ? kHudMicro : accent;
+        // Namen sind im Reader bereits auf ASCII transliteriert; bleibt trotzdem
+        // nur eine '?'-Kette (kaputter Read), steht dort ein Label statt Müll.
+        const char* nm = rows[i].watcher;
+        bool allQ = nm[0] != 0;
+        for (const char* q = nm; *q; ++q) if (*q != '?' && *q != ' ') { allQ = false; break; }
+        if (allQ) nm = "Spieler";
+        dl->AddRectFilled(ImVec2(x + 16.f, ry + 2.f), ImVec2(x + 19.f, ry + 10.f), teamCol, 1.f);
+        dl->AddText(nullptr, 11.f, ImVec2(x + 25.f, ry), kHudText, nm);
+        const float mW = ImGui::GetFont()->CalcTextSizeA(10.f, FLT_MAX, 0.f, mtxt).x;
+        dl->AddText(nullptr, 10.f, ImVec2(x + w - 16.f - mW, ry + 1.f), kHudSub, mtxt);
     }
 }
 
@@ -1203,31 +1244,30 @@ void DrawRadar(const GameCache& cache, int scrW, int scrH) {
     // ── Radar-Hintergrund & Rahmen ─────────────────────────────────────────
     int bgAlpha = (int)(g_cfg.radarAlpha * 255.f);
     if (bgAlpha < 30) bgAlpha = 30; if (bgAlpha > 255) bgAlpha = 255;
-    ImU32 bg = IM_COL32(14, 16, 22, bgAlpha);
-    ImU32 borderCol = IM_COL32(65, 75, 95, 180);
+    ImU32 bg = WithAlpha(kHudPanel, bgAlpha);
+    ImU32 borderCol = kHudBorder;
+    const ImU32 gridCol = WithAlpha(kHudBorder, 90);
 
     if (g_cfg.radarShape == 0) {
         dl->AddCircleFilled(ImVec2(cx, cy), radius, bg, 48);
-        if (g_cfg.radarBorder) {
-            dl->AddCircle(ImVec2(cx, cy), radius + 1.f, IM_COL32(0, 0, 0, 160), 48, 1.5f);
-            dl->AddCircle(ImVec2(cx, cy), radius, borderCol, 48, 1.0f);
-        }
+        if (g_cfg.radarBorder)
+            dl->AddCircle(ImVec2(cx, cy), radius, borderCol, 48, 1.f);
     } else {
-        dl->AddRectFilled(ImVec2(x, y), ImVec2(x + size, y + size), bg, 6.f);
-        if (g_cfg.radarBorder) {
-            dl->AddRect(ImVec2(x - 1.f, y - 1.f), ImVec2(x + size + 1.f, y + size + 1.f), IM_COL32(0, 0, 0, 160), 6.f, 0, 1.5f);
-            dl->AddRect(ImVec2(x, y), ImVec2(x + size, y + size), borderCol, 6.f, 0, 1.0f);
-        }
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(x + size, y + size), bg, 5.f);
+        if (g_cfg.radarBorder)
+            dl->AddRect(ImVec2(x, y), ImVec2(x + size, y + size), borderCol, 5.f, 0, 1.f);
     }
 
     // Dezentrales Raster (Kreuz + Distanzringe)
-    dl->AddLine(ImVec2(cx, y + 4.f), ImVec2(cx, y + size - 4.f), IM_COL32(255, 255, 255, 14), 1.f);
-    dl->AddLine(ImVec2(x + 4.f, cy), ImVec2(x + size - 4.f, cy), IM_COL32(255, 255, 255, 14), 1.f);
+    dl->AddLine(ImVec2(cx, y + 4.f), ImVec2(cx, y + size - 4.f), gridCol, 1.f);
+    dl->AddLine(ImVec2(x + 4.f, cy), ImVec2(x + size - 4.f, cy), gridCol, 1.f);
     if (g_cfg.radarShape == 0) {
-        dl->AddCircle(ImVec2(cx, cy), radius * 0.66f, IM_COL32(255, 255, 255, 10), 32, 1.f);
-        dl->AddCircle(ImVec2(cx, cy), radius * 0.33f, IM_COL32(255, 255, 255, 7), 24, 1.f);
+        dl->AddCircle(ImVec2(cx, cy), radius * 0.66f, WithAlpha(gridCol, 55), 32, 1.f);
+        dl->AddCircle(ImVec2(cx, cy), radius * 0.33f, WithAlpha(gridCol, 40), 24, 1.f);
     } else {
-        dl->AddRect(ImVec2(cx - radius * 0.5f, cy - radius * 0.5f), ImVec2(cx + radius * 0.5f, cy + radius * 0.5f), IM_COL32(255, 255, 255, 8), 0, 0, 1.f);
+        dl->AddRect(ImVec2(cx - radius * 0.5f, cy - radius * 0.5f),
+                    ImVec2(cx + radius * 0.5f, cy + radius * 0.5f),
+                    WithAlpha(gridCol, 45), 0, 0, 1.f);
     }
 
     // ── Local Player: Blickkegel & Zentrierter Blip ────────────────────────
@@ -1342,20 +1382,16 @@ void DrawRadar(const GameCache& cache, int scrW, int scrH) {
         }
     }
 
-    // Radar Header-Pille
+    // Radar Header: Glyph 3..15 + 10/600 Label (HUD.css Panel-Sprache).
     {
-        float labW = ImGui::GetFont()->CalcTextSizeA(11.f, FLT_MAX, 0.f, "RADAR").x;
-        dl->AddRectFilled(ImVec2(x + 5.f, y + 4.f), ImVec2(x + labW + 13.f, y + 18.f), IM_COL32(10, 12, 16, 200), 3.f);
-        if (g_cfg.espShadow)
-            dl->AddText(nullptr, 11.f, ImVec2(x + 9.f + 1.f, y + 4.f + 1.f), IM_COL32(0, 0, 0, 180), "RADAR");
-        dl->AddText(nullptr, 11.f, ImVec2(x + 9.f, y + 4.f), IM_COL32(200, 210, 225, 210), "RADAR");
+        const ImU32 accent = HudAccent();
+        ui::icons::Draw(dl, ui::icons::Radar, ImVec2(x + 15.f, y + 12.f), 14.f, accent);
+        dl->AddText(nullptr, 10.f, ImVec2(x + 26.f, y + 6.f), kHudText, "RADAR");
     }
 
     char zbuf[16]; snprintf(zbuf, sizeof(zbuf), "%.2fx", zoom);
     float zw = ImGui::GetFont()->CalcTextSizeA(10.f, FLT_MAX, 0.f, zbuf).x;
-    if (g_cfg.espShadow)
-        dl->AddText(nullptr, 10.f, ImVec2(x + size - zw - 6.f + 1.f, y + size - 14.f + 1.f), IM_COL32(0, 0, 0, 180), zbuf);
-    dl->AddText(nullptr, 10.f, ImVec2(x + size - zw - 6.f, y + size - 14.f), IM_COL32(140, 150, 170, 180), zbuf);
+    dl->AddText(nullptr, 10.f, ImVec2(x + size - zw - 8.f, y + size - 16.f), kHudMicro, zbuf);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

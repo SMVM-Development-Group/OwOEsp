@@ -34,6 +34,7 @@ std::thread       g_readThread;
 std::thread       g_bhopThread;
 std::thread       g_chamsThread;
 std::thread       g_smoothThread;
+std::thread       g_autoChatThread;
 std::atomic<int>  g_scrW{ 1920 };
 std::atomic<int>  g_scrH{ 1080 };
 
@@ -45,7 +46,7 @@ ReaderStats g_readerStats{};
 // Der Reader misst echte Projektile (m_vInitialVelocity / m_flDetonateTime /
 // m_flSpawnTime) und passt die Pre-Throw-Formel live an — dadurch stimmen
 // Landepunkt + Zünder nach kurzer Zeit exakt, ohne feste Magic Numbers.
-std::atomic<float> g_nadeSpeedK{ 1090.f };
+std::atomic<float> g_nadeSpeedK{ 675.f };  // = 750*0.9 (Molo/Inc real 630 — VData-Read geht vor)
 std::atomic<float> g_nadeFuseS[NADEK_COUNT] = {
     std::atomic<float>(0.f),   // Smoke:      Detonation beim Aufprall
     std::atomic<float>(0.f),   // Molotov:    Bruch beim Aufprall
@@ -217,6 +218,64 @@ uintptr_t GetLocalPawn() {
     return s_val;
 }
 
+// SIGNONSTATE_FULL = 6. Während Connect/Loading (0..5) darf nichts ins
+// Game-Memory geschrieben werden — falsche Jump-/Glow-Writes killen den
+// Steam-Session-Handshake ("No Steam Logon" + Crash). Relativ-Offsets aus
+// engine2 sind seit Monaten stabil; der Pointer selbst kommt vom Updater.
+bool IsFullyInGame() {
+    if (!g_mem.IsValid() || !offsets::dwNetworkGameClient) return false;
+    static uintptr_t s_eng = 0;
+    static DWORD     s_engMs = 0;
+    const DWORD now = GetTickCount();
+    if (!s_eng || now - s_engMs > 5000) {
+#ifdef _WIN32
+        s_eng = g_mem.GetModuleBase("engine2.dll");
+#else
+        s_eng = g_mem.GetModuleBase("engine2.so");
+        if (!s_eng) s_eng = g_mem.GetModuleBase("engine2.dll");
+#endif
+        s_engMs = now;
+    }
+    if (!s_eng) return false;
+    const uintptr_t ngc = g_mem.Read<uintptr_t>(s_eng + offsets::dwNetworkGameClient);
+    if (!ngc || ngc < 0x10000ull) return false;
+    const uintptr_t soOff = offsets::dwNetworkGameClient_signOnState
+                                ? offsets::dwNetworkGameClient_signOnState
+                                : 0x230;
+    const int32_t state = g_mem.Read<int32_t>(ngc + soOff);
+    return state == 6; // SIGNONSTATE_FULL
+}
+
+bool ReadViewAngles(Vector3& out) {
+    out = {};
+    if (!g_mem.IsValid() || !g_client) return false;
+    auto sane = [](const Vector3& v) {
+        if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z)) return false;
+        if (v.x <= -89.5f || v.x >= 89.5f) return false;
+        if (v.y <= -720.f || v.y >= 720.f) return false;
+        // (0,0) ist der klassische Read eines stale dwViewAngles (falsche
+        // Adresse -> Nullen). Der alte sane()-Check akzeptierte das und
+        // Triggerbot/Arrow/Radar/Autostrafe rechneten mit Blickwinkel 0.
+        if (v.x == 0.f && v.y == 0.f) return false;
+        return true;
+    };
+    // PRIMÄR: a2x-dwViewAngles (Global in client.dll). Der Wert kommt aus
+    // Cache/Fallback des laufenden Builds; SigScan leitet ihn bei Bedarf aus
+    // dwCSGOInput ab, wenn der Dump hinterherhinkt.
+    if (offsets::dwViewAngles) {
+        Vector3 va = g_mem.Read<Vector3>(g_client + offsets::dwViewAngles);
+        if (sane(va)) { out = va; return true; }
+    }
+    // Fallback: Global-Adresse dwViewAngles = dwCSGOInput-Global + 0x688
+    // (RVA-Abstand in .data — NICHT *(dwCSGOInput)+0x688, das ist ein Feld im
+    // CInput-Objekt und liefert Müll).
+    if (offsets::dwCSGOInput) {
+        Vector3 va = g_mem.Read<Vector3>(g_client + offsets::dwCSGOInput + 0x688);
+        if (sane(va)) { out = va; return true; }
+    }
+    return false;
+}
+
 static uintptr_t ResolveEntityHandle(uintptr_t entitySystem, int32_t handle) {
     if (!entitySystem || handle <= 0) return 0;
     int idx = handle & 0x7FFF;
@@ -355,6 +414,11 @@ static void ReadPlayerBones(uintptr_t node, Vector3 origin, PlayerData& out, con
 // Linux wird daraus EIN process_vm_readv pro Phase statt hunderte Einzel-Syscalls.
 static bool s_liteTick = false;
 
+// Zeitpunkt, an dem die Spotted-Maske zuletzt ein plausibles m_bSpotted-Bool
+// geliefert hat. Aelter als 1 s -> die Vis-Gates wuerden jedes Ziel verwerfen,
+// die Render-Seite schaltet dann auf fail-open (AimCache::visDataOk).
+static DWORD s_spotOkTick = 0;
+
 // Batch-Kandidat eines Controller-Slots (wird durch die Phasen angereichert).
 struct RpCand {
     int       slot   = 0;
@@ -375,6 +439,7 @@ struct RpCand {
     bool      slotOk   = false; // lebt + Team/HP ok + Node + nicht dormant
     Vector3   origin{};
     uint8_t   spotRaw[4][20]{};
+    bool      spotOk[4] = { false, false, false, false }; // Read erfolgreich
     int       spotReq[4] = { -1, -1, -1, -1 };
     // Waffen
     bool      wepFresh = false;
@@ -386,6 +451,173 @@ struct RpCand {
     int16_t   wepActiveId = 0;
     int16_t   wepVecIds[4]{};
 };
+
+// ── Name-Sanitizing (UTF-8 → druckbares ASCII) ──────────────────────────────
+//
+// Die HUD-/ESP-Texte laufen über den ImGui-Defaultfont (ProggyClean, nur
+// ASCII). Ein Steam-Name mit Nicht-ASCII (Cyrillisch, CJK, Emoji, geschützte
+// Leerzeichen) wurde dort als Kette von '?' gerendert — in der Spectator-Liste
+// stand deshalb "???" statt des Namens.
+//
+// Deshalb wird der Name direkt beim Lesen normalisiert: Latein (inkl.
+// Diakritika) und Kyrillisch werden transliteriert, Format-Zeichen und
+// Steuerbytes verworfen, Weißraum zusammengefasst. Bleibt nichts übrig, steht
+// ein neutrales Label da — nie eine Fragezeichen-Wand.
+namespace {
+    // 0xC0..0xDF (Latin-1 Supplement, Großbuchstaben) → Grundbuchstabe
+    constexpr char kLatin1Hi[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTs";
+    // 0xE0..0xFF (Latin-1 Supplement, Kleinbuchstaben) → Grundbuchstabe
+    constexpr char kLatin1Lo[] = "aaaaaaaceeeeiiiidnoooooxouuuuyty";
+    // 0x100..0x17F (Latin Extended-A) → Grundbuchstabe
+    constexpr char kLatinExt[] =
+        "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiJjJjKkkLlLlLlL"
+        "lLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
+    // Längen festgenagelt: der Index ist cp-Basis, ein zu kurzer String
+    // liest benachbarte Literale (Müll/Namenabriss).
+    static_assert(sizeof(kLatin1Hi) == 33, "kLatin1Hi deckt 0xC0..0xDF");
+    static_assert(sizeof(kLatin1Lo) == 33, "kLatin1Lo deckt 0xE0..0xFF");
+    static_assert(sizeof(kLatinExt) == 129, "kLatinExt deckt 0x100..0x17F");
+    // 0x410..0x42F / 0x430..0x44F (Kyrillisch)
+    constexpr const char* kCyrUpper[32] = {
+        "A","B","V","G","D","E","Zh","Z","I","Y","K","L","M","N","O","P",
+        "R","S","T","U","F","Kh","Ts","Ch","Sh","Shch","","Y","","E","Yu","Ya"
+    };
+    constexpr const char* kCyrLower[32] = {
+        "a","b","v","g","d","e","zh","z","i","y","k","l","m","n","o","p",
+        "r","s","t","u","f","kh","ts","ch","sh","shch","","y","","e","yu","ya"
+    };
+}
+
+static void SanitizePlayerName(const char* raw, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!raw) { snprintf(out, cap, "Spieler"); return; }
+
+    size_t o = 0;
+    bool lastSpace = true;                 // führenden Weißraum schlucken
+    auto put = [&](const char* s) {
+        for (; s && *s && o + 1 < cap; ++s) out[o++] = *s;
+    };
+    auto putSpace = [&]() {
+        if (o == 0 || lastSpace) return;
+        if (o + 1 < cap) out[o++] = ' ';
+        lastSpace = true;
+    };
+
+    const unsigned char* p = (const unsigned char*)raw;
+    while (*p && o + 1 < cap) {
+        const unsigned char c = *p;
+        if (c < 0x80) {
+            const char ch = (char)c;
+            if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') { putSpace(); ++p; continue; }
+            if (c >= 0x20 && c < 0x7F) {
+                if (o + 1 < cap) out[o++] = ch;
+                lastSpace = false;
+            }
+            ++p;
+            continue;
+        }
+        // 2-Byte-Sequenz
+        if ((c & 0xE0) == 0xC0 && p[1]) {
+            const unsigned cp = ((unsigned)(c & 0x1F) << 6) | (p[1] & 0x3F);
+            p += 2;
+            if (cp == 0x00A0 || cp == 0x00AD) { putSpace(); continue; }
+            if (cp >= 0x00C0 && cp <= 0x00FF) {
+                const char ch = (cp < 0x00E0) ? kLatin1Hi[cp - 0x00C0]
+                                              : kLatin1Lo[cp - 0x00E0];
+                if (o + 1 < cap) out[o++] = ch;
+                lastSpace = false;
+                continue;
+            }
+            if (cp == 0x0401) { put("E");  lastSpace = false; continue; }
+            if (cp == 0x0451) { put("e");  lastSpace = false; continue; }
+            if (cp >= 0x0410 && cp <= 0x042F) { put(kCyrUpper[cp - 0x0410]); lastSpace = false; continue; }
+            if (cp >= 0x0430 && cp <= 0x044F) { put(kCyrLower[cp - 0x0430]); lastSpace = false; continue; }
+            if (cp >= 0x0100 && cp <= 0x017F) {
+                const char ch = kLatinExt[cp - 0x0100];
+                if (o + 1 < cap) out[o++] = ch;
+                lastSpace = false;
+            }
+            continue;
+        }
+        // 3-Byte: Satzzeichen auf ASCII abbilden, Rest verwerfen
+        if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
+            const unsigned cp = ((unsigned)(c & 0x0F) << 12) |
+                                ((unsigned)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            p += 3;
+            char a = 0;
+            if (cp == 0x2018 || cp == 0x2019 || cp == 0x02BC) a = '\'';
+            else if (cp >= 0x201C && cp <= 0x201E)          a = '"';
+            else if (cp >= 0x2010 && cp <= 0x2015)          a = '-';
+            else if (cp == 0x2026)                          a = '.';
+            else if (cp == 0x2212)                          a = '-';
+            if (a) {
+                if (o + 1 < cap) out[o++] = a;
+                lastSpace = false;
+            }
+            continue;
+        }
+        // 4-Byte (Emoji/Ebene-1) verwerfen
+        if ((c & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { p += 4; continue; }
+        ++p;   // kaputte Sequenz: ein Byte weiter
+    }
+
+    if (o > 0 && out[o - 1] == ' ') --o;
+    out[o] = 0;
+    if (o == 0) snprintf(out, cap, "Spieler");
+}
+
+// Ist der Puffer eine brauchbare Namens-Zeichenkette? Adress-Bytes fallen hier
+// praktisch immer raus: das erste Byte eines Pointers ist meist < 0x20 (also
+// Steuerzeichen) und das low-Byte eines Heaps liegen nie im ASCII-Bereich.
+// Mindestens 2 Zeichen: die Fehlerform "nur ein Buchstabe" war genau der Fall,
+// in dem die ersten Zeichen eines Pointers als Text durchgingen.
+static bool PrintableName(const char* s, size_t cap) {
+    size_t n = 0;
+    for (; n + 1 < cap && s[n]; ++n) {
+        const unsigned char c = (unsigned char)s[n];
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    if (n < 2) return false;
+    if (s[n] != 0) return false;           // kein Terminator im Puffer
+    return true;
+}
+
+// ── Controller-Name lesen ────────────────────────────────────────────────────
+// m_sSanitizedPlayerName ist im CS2-Schema ein CUtlString (8-Byte-Pointer auf
+// den Heap-String); in aelteren Dumps lag an derselben Stelle ein inline
+// char[128]. Liest man den Pointer als Text, kommen genau die ersten 1-3
+// Bytes der Adresse heraus — daher "nur ein Buchstabe oder ein Punkt".
+// Beide Formen werden probiert, Plausibilitaet entscheidet.
+static void ReadControllerName(uintptr_t ctrl, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!ctrl || !g_mem.IsValid() || !schemas::m_sSanitizedPlayerName) {
+        snprintf(out, cap, "Spieler");
+        return;
+    }
+
+    const uintptr_t field = ctrl + schemas::m_sSanitizedPlayerName;
+    char buf[128] = {};
+
+    // A) inline char[] — nur akzeptieren, wenn der Text plausibel ist.
+    if (g_mem.ReadBuffer(field, buf, sizeof(buf) - 1) && PrintableName(buf, sizeof(buf))) {
+        SanitizePlayerName(buf, out, cap);
+        return;
+    }
+
+    // B) CUtlString: Pointer am Feld, String am Ziel.
+    uintptr_t ptr = 0;
+    if (g_mem.ReadBuffer(field, &ptr, sizeof(ptr)) &&
+        ptr > 0x10000ull && ptr < 0x00007FFFFFFFFFFFull) {
+        memset(buf, 0, sizeof(buf));
+        if (g_mem.ReadBuffer(ptr, buf, sizeof(buf) - 1) && PrintableName(buf, sizeof(buf))) {
+            SanitizePlayerName(buf, out, cap);
+            return;
+        }
+    }
+
+    snprintf(out, cap, "Spieler");
+}
 
 static int ReadPlayers(uintptr_t es, PlayerData* out, int maxOut, const Matrix4x4& vm, int scrW, int scrH,
                        AimTarget* aimBuf, int* aimCount,
@@ -403,11 +635,21 @@ static int ReadPlayers(uintptr_t es, PlayerData* out, int maxOut, const Matrix4x
     uintptr_t le0 = g_mem.Read<uintptr_t>(es + 0x10);
     if (!le0) return 0;
 
-    // Spotted-Kandidaten in fester Reihenfolge (registrierter Fund zuerst,
-    // dann Schema, dann Legacy — Semantik wie bisher).
+    // Spotted-Kandidaten in fester Reihenfolge: Schema-/Dump-Wert ZUERST (der
+    // registrierte Klassen-Override ist die Wahrheit), dann der zuletzt
+    // bestaetigte, dann die Legacy-Offsets. Auswahlkriterium ist der
+    // Lese-Erfolg, NICHT "irgendein Byte ist nonzero" — sonst gewinnt ein
+    // zufaelliger Fremdwert (z.B. ein Float an 0x1E88) die Wahl, wird als
+    // s_spotOff gelernt und liefert fuer immer eine Maske ohne unser Bit.
     static uintptr_t s_spotOff = 0;
-    uintptr_t spotOffs[4] = { s_spotOff, schemas::m_entitySpottedState,
-                              (uintptr_t)0x1E88, (uintptr_t)0x1C60 };
+    const uintptr_t spotPrim = schemas::m_entitySpottedState ? schemas::m_entitySpottedState
+                                                             : (uintptr_t)0x1E88;
+    uintptr_t spotOffs[4] = { spotPrim, s_spotOff, (uintptr_t)0x1E88, (uintptr_t)0x1C60 };
+    for (int c = 1; c < 4; ++c) {
+        if (!spotOffs[c]) continue;
+        for (int k = 0; k < c; ++k)
+            if (spotOffs[k] == spotOffs[c]) { spotOffs[c] = 0; break; }
+    }
 
     // Lokalen Controller-Index (1-64) fuer die Spotted-Mask: gecacht (Slot
     // wechselt im Match praktisch nie); Revalidierung bei Wechsel oder alle 2s.
@@ -616,7 +858,11 @@ static int ReadPlayers(uintptr_t es, PlayerData* out, int maxOut, const Matrix4x
             if (!ok[g + 0]) cands[j].flags = 0;
             if (!ok[g + 1]) cands[j].node  = 0;
             if (!ok[g + 2]) cands[j].vel   = {};
-            // Spot-Read-Fehler bleiben 0 (spotRaw ist wert-initialisiert).
+            // Spot-Read-Fehler bleiben 0 (spotRaw ist wert-initialisiert) —
+            // spotOk merkt sich, ob der Kandidat ueberhaupt lesbar war.
+            for (int c = 0; c < 4; ++c)
+                if (cands[j].spotReq[c] >= 0)
+                    cands[j].spotOk[c] = ok[cands[j].spotReq[c]] != 0;
         }
     }
 
@@ -880,10 +1126,7 @@ static int ReadPlayers(uintptr_t es, PlayerData* out, int maxOut, const Matrix4x
                         od.pawnAddr = cd.pawn;
                         od.specPawn = specPawnAddr;
                         od.specMode = specModeVal;
-                        char snm[32]{};
-                        g_mem.ReadBuffer(cd.ctrl + schemas::m_sSanitizedPlayerName,
-                                         snm, sizeof(snm) - 1);
-                        memcpy(od.name, snm, 32);
+                        ReadControllerName(cd.ctrl, od.name, sizeof(od.name));
                         count++;
                     }
                 }
@@ -903,39 +1146,31 @@ static int ReadPlayers(uintptr_t es, PlayerData* out, int maxOut, const Matrix4x
             pvel.z > 2000.f || pvel.z < -2000.f)
             pvel = {};
 
-        // Visibility: unser Spot-Kandidat mit irgendeinem Nonzero gewinnt
-        // (Semantik des früheren Kandidaten-Loops, inkl. Radar-Fallback).
+        // Visibility: Kandidat = erster erfolgreicher Read mit sauberem
+        // m_bSpotted-Bool. Das fruehere "irgendein Byte ist nonzero"-Raten
+        // konnte einen Fremdwert (z.B. Float an 0x1E88) als s_spotOff lernen
+        // — die Maske war danach dauerhaft falsch und jedes Vis-Gate hat
+        // jedes Ziel verworfen (Aim/Trigger tot, ESP weiter sichtbar).
         bool visible = false;
         bool radarSpotted = false;
         {
-            uint32_t mask0 = 0, mask1 = 0;
-            bool found = false;
+            int     cSel = -1;
+            uint8_t b    = 0;
             for (int c = 0; c < 4; ++c) {
-                uintptr_t off = spotOffs[c];
-                if (!off) continue;
-                uint8_t b = 0; uint32_t m0 = 0, m1 = 0;
-                if (cd.spotReq[c] >= 0) {
-                    memcpy(&b,  cd.spotRaw[c] + 0x8,  1);
-                    memcpy(&m0, cd.spotRaw[c] + 0xC,  4);
-                    memcpy(&m1, cd.spotRaw[c] + 0x10, 4);
-                }
-                if (m0 != 0 || m1 != 0 || b != 0) {
-                    radarSpotted = b != 0;
-                    mask0 = m0; mask1 = m1;
-                    s_spotOff = off;
-                    found = true;
-                    break;
-                }
-                radarSpotted = b != 0;
-                mask0 = m0; mask1 = m1;
+                if (!cd.spotOk[c]) continue;
+                uint8_t cb = cd.spotRaw[c][0x8];
+                if (cb <= 1) { cSel = c; b = cb; break; } // plausibles Bool
+                if (cSel < 0) { cSel = c; b = cb; }       // lesbar, aber unsauber
             }
-            if (!found) {
-                // Billiger Fallback statt Brute-Scan: nur Radar-Bit
-                // (Wert stammt aus dem bereits gelesenen Batch).
-                uintptr_t offFb = schemas::m_entitySpottedState ? schemas::m_entitySpottedState
-                                                                : (uintptr_t)0x1E88;
-                int cFb = (spotOffs[1] == offFb) ? 1 : 2;
-                if (cd.spotReq[cFb] >= 0) radarSpotted = cd.spotRaw[cFb][0x8] != 0;
+            uint32_t mask0 = 0, mask1 = 0;
+            if (cSel >= 0) {
+                memcpy(&mask0, cd.spotRaw[cSel] + 0xC,  4);
+                memcpy(&mask1, cd.spotRaw[cSel] + 0x10, 4);
+                radarSpotted = b != 0;
+                if (b <= 1) {
+                    s_spotOkTick = GetTickCount();
+                    if (spotOffs[cSel]) s_spotOff = spotOffs[cSel];
+                }
             }
             int idx = localCtrlIndex - 1;
             bool maskVisible = false;
@@ -956,8 +1191,10 @@ static int ReadPlayers(uintptr_t es, PlayerData* out, int maxOut, const Matrix4x
                 static DWORD lastDbg = 0;
                 DWORD nd = GetTickCount();
                 if (nd - lastDbg > 1500) {
-                    printf("[spotted] local=%d idx=%d mask0=%08X mask1=%08X rad=%d vis=%d team=%d dist=%.0f\n",
-                           localCtrlIndex, idx, mask0, mask1, radarSpotted, visible, (int)cd.team,
+                    printf("[spotted] local=%d idx=%d cand=%d off=0x%llX b=%d mask0=%08X mask1=%08X rad=%d vis=%d team=%d dist=%.0f\n",
+                           localCtrlIndex, idx, cSel,
+                           cSel >= 0 ? (unsigned long long)spotOffs[cSel] : 0ull, (int)b,
+                           mask0, mask1, radarSpotted, visible, (int)cd.team,
                            sqrtf((cd.origin.x-eyePos.x)*(cd.origin.x-eyePos.x)+(cd.origin.y-eyePos.y)*(cd.origin.y-eyePos.y)));
                     lastDbg = nd;
                 }
@@ -980,7 +1217,7 @@ static int ReadPlayers(uintptr_t es, PlayerData* out, int maxOut, const Matrix4x
         // SLOW-Tier: Namen (alle ~15 Ticks, sonst Slot-Cache)
         // Spec-Liste braucht Zielnamen auch bei name=aus -> mit einbeziehen.
         if ((slowTick || cd.resync) && (g_cfg.name || g_cfg.specListEnable || g_menuOpen) && !s_liteTick) {
-            g_mem.ReadBuffer(cd.ctrl + schemas::m_sSanitizedPlayerName, sm.name, sizeof(sm.name) - 1);
+            ReadControllerName(cd.ctrl, sm.name, sizeof(sm.name));
         }
         memcpy(out[count].name, sm.name, 32);
 
@@ -1098,12 +1335,19 @@ static const char* ReadMapNameCached() {
     const uintptr_t gv = g_mem.Read<uintptr_t>(g_client + offsets::dwGlobalVars);
     if (!gv) return s_buf;
 
-    const uintptr_t kCandidates[2] = { 0x1B8, 0x188 };
+    // Kandidaten je Build (UC/ExitScam/a2x): 0x188 aktuell, 0x180 Map-Ptr,
+    // 0x1B8 aelter, 0x230 Variante (ptr-2 String). Reihenfolge: neueste zuerst.
+    const uintptr_t kCandidates[] = { 0x188, 0x180, 0x1B8, 0x230 };
     for (uintptr_t off : kCandidates) {
         const uintptr_t p = g_mem.Read<uintptr_t>(gv + off);
         if (!p || p < 0x10000ull || p > 0x7FFFFFFFFFFFull) continue;
         char tmp[32] = {};
-        if (!g_mem.ReadBuffer(p, tmp, sizeof(tmp) - 1)) continue;
+        // Variante 0x230: manche Builds speichern den String 2 Bytes vor dem Ptr.
+        if (off == 0x230) {
+            if (!g_mem.ReadBuffer(p > 2 ? p - 2 : p, tmp, sizeof(tmp) - 1)) continue;
+        } else {
+            if (!g_mem.ReadBuffer(p, tmp, sizeof(tmp) - 1)) continue;
+        }
         if (IsPlausibleMapName(tmp)) { memcpy(s_buf, tmp, sizeof(s_buf)); break; }
     }
     return s_buf;
@@ -2054,6 +2298,16 @@ static void ReadLocalWeaponAndRecoil(GameCache& local, uintptr_t lp) {
                             if (local.throwStrength < 0.f) local.throwStrength = 0.f;
                             if (local.throwStrength > 1.f) local.throwStrength = 1.f;
                             local.pinPulled = g_mem.Read<uint8_t>(weapon + schemas::m_bPinPulled) != 0;
+                            // Basis-Wurfgeschwindigkeit: entity + m_nSubclassID + 8 = CCSWeaponBaseVData*
+                            // → m_flThrowVelocity. Pro Waffentyp exakt (750/700 …), kein Ratetisch nötig.
+                            local.throwBaseVel = 0.f;
+                            {
+                                uintptr_t vdata = g_mem.Read<uintptr_t>(weapon + schemas::m_nSubclassID + 8);
+                                if (vdata) {
+                                    float tv = g_mem.Read<float>(vdata + schemas::m_flThrowVelocity);
+                                    if (isfinite(tv) && tv > 50.f && tv < 2000.f) local.throwBaseVel = tv;
+                                }
+                            }
                             // Für den Formel-Abgleich (Kalibrierung beim Projektil)
                             s_nadeLastStrength = local.throwStrength;
                             s_nadeLastVel      = local.localVelocity;
@@ -2263,6 +2517,9 @@ void GameReaderThread() {
                     }
                 }
                 if (!done) {
+                    // Fallbacks: a2x-dwViewAngles zuerst, dann dessen
+                    // Global-Alias dwCSGOInput+0x688 (RVA-Abstand in .data).
+                    // (0,0) = stale Adresse -> nie als Blickwinkel übernehmen.
                     Vector3 direct = g_mem.Read<Vector3>(g_client + offsets::dwViewAngles);
                     bool sane = isfinite(direct.x) && isfinite(direct.y) &&
                                 direct.x > -89.f && direct.x < 89.f &&
@@ -2270,14 +2527,15 @@ void GameReaderThread() {
                                 (direct.x != 0.f || direct.y != 0.f);
                     if (sane) {
                         local.localViewAngles = direct;
-                    } else {
-                        uintptr_t csgoInput = g_mem.Read<uintptr_t>(g_client + offsets::dwCSGOInput);
-                        if (csgoInput) {
-                            Vector3 fb = g_mem.Read<Vector3>(csgoInput + 0x688);
-                            if (isfinite(fb.x) && isfinite(fb.y) &&
-                                fb.x > -89.f && fb.x < 89.f &&
-                                fb.y >= -180.f && fb.y <= 180.f)
-                                local.localViewAngles = fb;
+                        done = true;
+                    }
+                    if (!done && offsets::dwCSGOInput) {
+                        Vector3 fb = g_mem.Read<Vector3>(g_client + offsets::dwCSGOInput + 0x688);
+                        if (isfinite(fb.x) && isfinite(fb.y) &&
+                            fb.x > -89.f && fb.x < 89.f &&
+                            fb.y >= -180.f && fb.y <= 180.f &&
+                            (fb.x != 0.f || fb.y != 0.f)) {
+                            local.localViewAngles = fb;
                         }
                     }
                 }
@@ -2364,7 +2622,7 @@ void GameReaderThread() {
                             float scale = s_nadeLastStrength * 0.7f + 0.3f;
                             if (scale > 0.45f && vlen > 100.f) {
                                 float K = vlen / scale;
-                                if (K > 650.f && K < 1700.f) {
+                                if (K > 560.f && K < 1000.f) {   // 675±(VData-Ausreißer) statt 650..1700
                                     float cur = g_nadeSpeedK.load(std::memory_order_relaxed);
                                     K = cur * 0.6f + K * 0.4f;
                                     g_nadeSpeedK.store(K, std::memory_order_relaxed);
@@ -2398,6 +2656,7 @@ void GameReaderThread() {
 
             local.valid   = true;
             aimLocal.valid = true;
+            aimLocal.visDataOk = (GetTickCount() - s_spotOkTick) < 1000;
             // Kartenname fürs Ganzkarten-Radar (1×/s, gepuffert — billig).
             {
                 const char* mn = ReadMapNameCached();
@@ -2544,6 +2803,30 @@ void GameReaderThread() {
         const long long periodUs = 1000000LL / (long long)hz;
         auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - frameStart).count();
+
+        // Diagnose 1x/10 s: effektive Rate + Tick-Kosten. Uebersteigt ein Tick
+        // das Perioden-Budget, laeuft der Thread ohne Schlaf am Anschlag und
+        // frisst dem Spiel einen ganzen Kern — genau das, was sich als
+        // "Movement laggy" anfuehlt.
+        {
+            static auto     s_diagStart = std::chrono::steady_clock::now();
+            static uint32_t s_n         = 0;
+            static long long s_usSum    = 0;
+            ++s_n;
+            s_usSum += (long long)elapsed;
+            const auto nowTp = std::chrono::steady_clock::now();
+            const auto winMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   nowTp - s_diagStart).count();
+            if (winMs >= 10000) {
+                printf("[reader] %.0f Hz eff | tick %.2f ms | budget %.2f ms | slots=%d\n",
+                       (double)s_n * 1000.0 / (double)winMs,
+                       (double)s_usSum / 1000.0 / (double)s_n,
+                       1000.0 / (double)hz,
+                       g_readerStats.playerCount.load(std::memory_order_relaxed));
+                s_n = 0; s_usSum = 0; s_diagStart = nowTp;
+            }
+        }
+
         auto sleepUs = periodUs - elapsed;
         if (sleepUs > 200LL)
             std::this_thread::sleep_for(std::chrono::microseconds(sleepUs));

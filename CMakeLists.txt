@@ -71,6 +71,7 @@ set(CORE_SRC
     pch.cpp
     core/Globals.cpp
     core/Config.cpp
+    core/OnlineConfigs.cpp
     core/Input.cpp
     core/OffsetsUpdater.cpp
     core/SigScan.cpp
@@ -88,6 +89,7 @@ set(FEATURES_SRC
     features/Chams.cpp
     features/RadarMap.cpp
     features/Bhop.cpp
+    features/AutoChat.cpp
     features/Triggerbot.cpp
     features/Aimbot.cpp
     features/CoordinateSaver.cpp
@@ -126,6 +128,7 @@ add_executable(OwOEspPreview
     pch.cpp
     core/Globals.cpp
     core/Config.cpp
+    core/OnlineConfigs.cpp
     core/OffsetsUpdater.cpp
     ${UI_SRC}
     ${IMGUI_CORE}

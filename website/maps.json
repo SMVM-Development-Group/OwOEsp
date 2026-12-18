@@ -1,0 +1,15 @@
+{
+  "default": "de_dust2",
+  "maps": {
+    "de_dust2":   { "label": "Dust II",  "image": "radars/de_dust2.png",   "scale": 4.40, "offsetX": 2470, "offsetY": 1255 },
+    "de_mirage":  { "label": "Mirage",   "image": "radars/de_mirage.png",  "scale": 5.02, "offsetX": 3240, "offsetY": 3410 },
+    "de_inferno": { "label": "Inferno",  "image": "radars/de_inferno.png", "scale": 4.91, "offsetX": 2090, "offsetY": 1150 },
+    "de_nuke":    { "label": "Nuke",     "image": "radars/de_nuke.png",    "scale": 6.98, "offsetX": 3290, "offsetY": 5990 },
+    "de_ancient": { "label": "Ancient",  "image": "radars/de_ancient.png", "scale": 4.26, "offsetX": 2590, "offsetY": 2520 },
+    "de_anubis":  { "label": "Anubis",   "image": "radars/de_anubis.png",  "scale": 5.25, "offsetX": 2830, "offsetY": 2030 },
+    "de_cache":   { "label": "Cache",    "image": "radars/de_cache.png",   "scale": 5.54, "offsetX": 2020, "offsetY": 2390 },
+    "de_overpass":{ "label": "Overpass", "image": "radars/de_overpass.png","scale": 5.18, "offsetX": 4830, "offsetY": 3540 },
+    "de_train":   { "label": "Train",    "image": "radars/de_train.png",   "scale": 4.74, "offsetX": 2730, "offsetY": 2360 },
+    "de_vertigo": { "label": "Vertigo",  "image": "radars/de_vertigo.png", "scale": 4.96, "offsetX": 3890, "offsetY": 3800 }
+  }
+}

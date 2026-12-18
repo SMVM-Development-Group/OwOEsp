@@ -38,6 +38,22 @@ namespace offsetsupdater {
     int  AppliedCount();
     // Datum des Dump-Stands (YYYY-MM-DD oder "?") — Diagnose bei CS2-Updates
     const char* DumpDate();
-    // Fixiert einen Offset (Signatur-Scan): Updater überschreibt ihn nicht mehr
-    void LockValue(const char* name, uintptr_t value);
+    // Fixiert einen Offset (Signatur-Scan): Updater überschreibt ihn nicht mehr.
+    // persist=true schreibt den Wert zusätzlich in den Cache — nur für
+    // build-stabile (modul-relative) Werte verwenden.
+    void LockValue(const char* name, uintptr_t value, bool persist = true);
+    // Hebt alle Fixierungen auf (nach einem CS2-Update muss neu gescannt werden).
+    void UnlockAll();
+    // true = per SigScan/Namen aufgelöst und fixiert.
+    bool IsLockedValue(const char* name);
+
+    // true = die aktiven Offsets passen nachweislich zum laufenden client.dll-
+    // Build. NUR dann dürfen Features ins Spiel schreiben (Bhop/Chams) —
+    // stale Offsets waren die Ursache für "No Steam Logon"+Crash beim
+    // Rundenstart nach einem CS2-Update.
+    bool WritesAllowed();
+
+    // Erzwingt einen erneuten Download (asynchron). Nützlich wenn ein Feature
+    // unplausible Werte liest (z.B. Jump-Button).
+    void RequestRefresh(const char* reason);
 }

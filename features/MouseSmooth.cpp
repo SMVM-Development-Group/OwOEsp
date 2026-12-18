@@ -43,6 +43,25 @@ HWND  s_hwnd  = nullptr;
 float s_pendX = 0.f, s_pendY = 0.f; // Fade-Puffer (soll noch „ausklingen")
 float s_corrX = 0.f, s_corrY = 0.f; // noch nicht injizierte Gegenkorrektur
 
+// Physische Maustasten aus der Raw-Senke: Bit 0..4 = L / R / M / X1 / X2.
+// GetAsyncKeyState liefert fuer VK_XBUTTON1/2 nur unzuverlaessig den Zustand,
+// waehrend das Spiel Raw-Input haelt — die Senke sieht die echten Events
+// fokusunabhaengig und ist damit die belastbare Quelle fuer Aim-/Trigger-Keys.
+std::atomic<uint32_t> s_rawButtons{ 0 };
+
+#ifndef RI_MOUSE_BUTTON_1_DOWN
+#define RI_MOUSE_BUTTON_1_DOWN 0x0001
+#define RI_MOUSE_BUTTON_1_UP   0x0002
+#define RI_MOUSE_BUTTON_2_DOWN 0x0004
+#define RI_MOUSE_BUTTON_2_UP   0x0008
+#define RI_MOUSE_BUTTON_3_DOWN 0x0010
+#define RI_MOUSE_BUTTON_3_UP   0x0020
+#define RI_MOUSE_BUTTON_4_DOWN 0x0040
+#define RI_MOUSE_BUTTON_4_UP   0x0080
+#define RI_MOUSE_BUTTON_5_DOWN 0x0100
+#define RI_MOUSE_BUTTON_5_UP   0x0200
+#endif
+
 bool GameForeground() {
     HWND fg = GetForegroundWindow();
     if (!fg) return false;
@@ -95,6 +114,25 @@ LRESULT CALLBACK SmoothWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) == sizeof(ri) &&
             ri.header.dwType == RIM_TYPEMOUSE) {
             const RAWMOUSE& rm = ri.data.mouse;
+            // Tastenzustand IMMER mitnehmen (auch fuer injizierte Events —
+            // sonst haengt ein Bit, wenn ein UP verloren geht).
+            {
+                const USHORT bf = rm.usButtonFlags;
+                if (bf) {
+                    uint32_t m = s_rawButtons.load(std::memory_order_relaxed);
+                    if (bf & RI_MOUSE_BUTTON_1_DOWN) m |= 1u << 0;
+                    if (bf & RI_MOUSE_BUTTON_1_UP)   m &= ~(1u << 0);
+                    if (bf & RI_MOUSE_BUTTON_2_DOWN) m |= 1u << 1;
+                    if (bf & RI_MOUSE_BUTTON_2_UP)   m &= ~(1u << 1);
+                    if (bf & RI_MOUSE_BUTTON_3_DOWN) m |= 1u << 2;
+                    if (bf & RI_MOUSE_BUTTON_3_UP)   m &= ~(1u << 2);
+                    if (bf & RI_MOUSE_BUTTON_4_DOWN) m |= 1u << 3;
+                    if (bf & RI_MOUSE_BUTTON_4_UP)   m &= ~(1u << 3);
+                    if (bf & RI_MOUSE_BUTTON_5_DOWN) m |= 1u << 4;
+                    if (bf & RI_MOUSE_BUTTON_5_UP)   m &= ~(1u << 4);
+                    s_rawButtons.store(m, std::memory_order_relaxed);
+                }
+            }
             // hDevice != NULL = physische Maus. Injektionen (hDevice == NULL,
             // per SendInput-Probe verifiziert) bleiben unangetastet.
             if (ri.header.hDevice && !(rm.usFlags & MOUSE_MOVE_ABSOLUTE) &&
@@ -118,6 +156,24 @@ LRESULT CALLBACK SmoothWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
 }
 
 } // namespace
+
+bool RawMouseButtonDown(int vk) {
+    int bit = -1;
+    switch (vk) {
+        case VK_LBUTTON:  bit = 0; break;
+        case VK_RBUTTON:  bit = 1; break;
+        case VK_MBUTTON:  bit = 2; break;
+        case VK_XBUTTON1: bit = 3; break;
+        case VK_XBUTTON2: bit = 4; break;
+        default: return false; // keine Maustaste -> Aufrufer nutzt GetAsyncKeyState
+    }
+    return (s_rawButtons.load(std::memory_order_relaxed) & (1u << bit)) != 0;
+}
+
+bool GameKeyDown(int vk) {
+    if (RawMouseButtonDown(vk)) return true;   // physischer Raw-Zustand zuerst
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 
 void MouseSmoothThread() {
     WNDCLASSEXA wc{};
@@ -147,7 +203,9 @@ void MouseSmoothThread() {
             DispatchMessageA(&msg); // WM_INPUT → SmoothWndProc
         }
         DrainTick();
-        Sleep(1); // timeBeginPeriod(1) ist global gesetzt (App-Start)
+        // Smooth-Aim aus: Raw-Senke muss nur noch die Maustasten fuer die
+        // Hotkeys aktuell halten — 250 Hz reichen, 1000 Hz fressen nur CPU.
+        Sleep(g_cfg.smoothAimEnable ? 1 : 4);
     }
 
     // Rest sauber ausgleichen, Senke abmelden.
@@ -164,4 +222,6 @@ void MouseSmoothThread() {
 
 #else
 void MouseSmoothThread() {} // Windows-only (Linux-Build nutzt den Stub)
+bool RawMouseButtonDown(int) { return false; }
+bool GameKeyDown(int) { return false; }
 #endif

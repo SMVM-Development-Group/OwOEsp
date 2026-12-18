@@ -101,6 +101,31 @@ uintptr_t Memory::GetModuleSize(const char* moduleName) {
     return size;
 }
 
+bool Memory::GetProcessPath(char* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+#ifdef _WIN32
+    if (!m_pid) return false;
+    // PROCESS_QUERY_LIMITED_INFORMATION reicht und ist auch bei geschützt
+    // gestarteten Spielen oft noch erlaubt.
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, m_pid);
+    if (!h) return false;
+    DWORD size = (DWORD)cap;
+    BOOL ok = QueryFullProcessImageNameA(h, 0, out, &size);
+    CloseHandle(h);
+    return ok != FALSE && out[0] != '\0';
+#else
+    if (!m_pid) return false;
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/%u/exe", m_pid);
+    ssize_t n = readlink(link, out, cap - 1);
+    if (n <= 0) return false;
+    out[n] = '\0';
+    return true;
+#endif
+}
+
+
 int Memory::ReadMany(const ReadReq* reqs, int count, uint8_t* ok) {
     if (ok && count > 0) memset(ok, 0, (size_t)count);
     if (!reqs || count <= 0 || !m_handle) return 0;

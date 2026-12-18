@@ -19,3 +19,11 @@ bool RunMarkerAimbot(const Matrix4x4& vm, bool valid, int scrW, int scrH);
 // Aim Bot (Rage): Head-Snap ohne Vis-Check (durch Wände) + optional Autofire.
 // Rueckgabe: true = Rage hat ein Ziel bearbeitet.
 bool RunRagebot(const AimCache& aimCache, int scrW, int scrH);
+
+// ── Aim/RCS-Koordination ────────────────────────────────────────────────────
+// True, solange ein Aim-Modul (Assist/Rage/Chicken/Ball/Marker) ein Ziel
+// fuehrt. Recoil + Anti-Recoil halten dann still: das Ziel wird bereits mit
+// der gepunchten ViewMatrix projiziert, der Aim-Modul zentriert also schon
+// die Kugel — eine zweite Korrektur wuerde die Maus unter dem Ziel wegziehen.
+// Latch mit ~120 ms Nachlauf, damit Frame-Reihenfolge keine Rolle spielt.
+bool AimSteeringActive();

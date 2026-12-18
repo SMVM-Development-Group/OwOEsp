@@ -2,12 +2,22 @@
 #include "Aimbot.h"
 #include "Cache.h"
 #include "CoordinateSaver.h"
+#include "MouseSmooth.h"
 #include "../core/Globals.h"
 #include "../core/Input.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+
+extern FILE* g_logFile;
+
+// Diagnose-Zeilen zusaetzlich ins Logfile (stdout ist im Release unsichtbar).
+#ifdef printf
+#undef printf
+#endif
+#define printf(...) do { ::printf(__VA_ARGS__); \
+    if (g_logFile) { ::fprintf(g_logFile, __VA_ARGS__); ::fflush(g_logFile); } } while (0)
 
 // ─────────────────────────────────────────────────────────────────────────────
 // features/Aimbot.cpp — Aim-Assist (human) + Aim Bot (rage)
@@ -30,11 +40,24 @@ namespace {
     static bool  s_randInit = false;
 
     inline float Rand01() { return (float)rand() / (float)RAND_MAX; }
+
+    // Steering-Latch: ein Aim-Modul fuehrt gerade die Maus. Recoil und
+    // Anti-Recoil lesen das ueber AimSteeringActive() und halten in der Zeit
+    // still — sonst schieben beide dieselbe Korrektur doppelt.
+    DWORD s_steerUntil = 0;
+    constexpr DWORD kSteerHoldMs = 120;
+    inline void SteerPing() { s_steerUntil = GetTickCount() + kSteerHoldMs; }
+}
+
+bool AimSteeringActive() {
+    // Tick-Differenz als signed: solange s_steerUntil in der Zukunft liegt,
+    // ist die Differenz klein-positiv (Ueberlauf-sicher).
+    return (DWORD)(s_steerUntil - GetTickCount()) < 0x80000000u;
 }
 
 bool RunAimbot(const GameCache& cache, const AimCache& aimCache, const UtilCache& utilCache, int scrW, int scrH) {
     if (!g_cfg.aimEnable || !aimCache.valid) return false;
-    if (!(GetAsyncKeyState(g_cfg.aimKey) & 0x8000)) {
+    if (!(GameKeyDown(g_cfg.aimKey))) {
         s_aimLastIdx = -2; s_over = 0.f; // Key los: Overshoot zurücksetzen
         int drX = 0, drY = 0;
         ConsumeExternalMouseMove(&drX, &drY); // Backlog leeren (kein Alt-Stand)
@@ -47,29 +70,55 @@ bool RunAimbot(const GameCache& cache, const AimCache& aimCache, const UtilCache
     float bestDist = g_cfg.aimFov;
     Vector2 aimScr{};
     DWORD ageMs = GetTickCount() - aimCache.stampMs;
+    // Vis-Gate nur, wenn die Spotted-Maske ueberhaupt plausible Daten liefert.
+    // Sonst (Offset stale / Maske tot) wuerde JEDES Ziel verworfen und der
+    // Assist waere still funktionslos -> fail-open statt still.
+    const bool visGate = g_cfg.aimCheckVis && aimCache.visDataOk;
+    int rejVis = 0, rejSmoke = 0, rejOff = 0;
 
     for (int ai = 0; ai < aimCache.count; ai++) {
         const auto& tg = aimCache.targets[ai];
         if (!tg.alive || tg.team == aimCache.localTeam) continue;
         // Kein Lock durch Wände (UC-Legit: spotted/visible-Check)
-        if (g_cfg.aimCheckVis && !tg.visible) continue;
+        if (visGate && !tg.visible) { rejVis++; continue; }
 
         Vector3 pred = PredictPos(tg.origin, tg.velocity, ageMs);
         Vector3 aimPos{ pred.x, pred.y,
                         pred.z + (tg.crouching ? g_cfg.aimHeightCrouch : g_cfg.aimHeightStand) };
         // Kein Lock durch Smoke (Strecke Auge->Ziel vs. Smoke-Kugeln)
         if (g_cfg.aimSmokeCheck &&
-            SmokeBlocksShot(cache.localEyePos, aimPos, utilCache.zones, utilCache.count))
+            SmokeBlocksShot(cache.localEyePos, aimPos, utilCache.zones, utilCache.count)) {
+            rejSmoke++;
             continue;
+        }
         Vector2 scr;
-        if (!WorldToScreen(aimPos, scr, aimCache.vm, scrW, scrH)) continue;
+        if (!WorldToScreen(aimPos, scr, aimCache.vm, scrW, scrH)) { rejOff++; continue; }
 
         float dx = scr.x - cx, dy = scr.y - cy;
         float d  = sqrtf(dx*dx + dy*dy);
         if (d < bestDist) { bestDist = d; bestIdx = ai; aimScr = scr; }
     }
 
+    // Diagnose (max. 1x/2s, nur solange die Aim-Taste gehalten wird).
+    {
+        static DWORD s_lastAimDbg = 0;
+        DWORD nd = GetTickCount();
+        if (nd - s_lastAimDbg > 2000) {
+            s_lastAimDbg = nd;
+            printf("[aim] cache=%d local=%d visOk=%d gate=%d best=%d rej vis=%d smoke=%d off=%d fov=%.0f key=0x%X\n",
+                   aimCache.count, aimCache.localTeam, (int)aimCache.visDataOk,
+                   (int)visGate, bestIdx, rejVis, rejSmoke, rejOff,
+                   g_cfg.aimFov, g_cfg.aimKey);
+        }
+    }
+
     if (bestIdx < 0) { s_aimLastIdx = -2; s_over = 0.f; return false; }
+
+    // Laeuft gerade ein Spray? m_iShotsFired > 0 heisst: der Punch steigt
+    // JETZT. In dieser Phase muss die Korrektur voll durchgehen — ein
+    // Tiefpass mit 30/s laesst das Kreuz mehrere Grad ueber dem Kopf
+    // zurueck ("er bewegt sich, aber die Schuesse gehen drueber").
+    const bool firing = cache.shotsFired > 0;
 
     // ── Smoothing: deltaTime-basiert, FPS-unabhaengig ────────────────────────
     static auto lastTime = std::chrono::steady_clock::now();
@@ -98,10 +147,12 @@ bool RunAimbot(const GameCache& cache, const AimCache& aimCache, const UtilCache
             s_aimLastIdx = bestIdx;
             float o = g_cfg.aimOvershoot;
             if (o < 0.f) o = 0.f; if (o > 60.f) o = 60.f;
+            if (firing) o = 0.f;             // im Spray niemals vorbeiflicken
             s_over = o;
             if (dist > 0.01f) { s_overDx = dx / dist; s_overDy = dy / dist; }
             else { s_overDx = 0.f; s_overDy = 0.f; }
         }
+        if (firing) { s_jx = s_jy = 0.f; s_over = 0.f; } // Spray = exakt, kein Zittern
         aimScr.x += s_jx + s_overDx * s_over;
         aimScr.y += s_jy + s_overDy * s_over;
         s_over *= expf(-5.f * dt); // ~200ms Settling
@@ -113,14 +164,34 @@ bool RunAimbot(const GameCache& cache, const AimCache& aimCache, const UtilCache
     static float carryX = 0.f, carryY = 0.f;   // Subpixel-Rest fuer fliessende Bewegung
     float mx = 0.f, my = 0.f;
 
-    const float deadzone = 3.f;                 // unter 3px: nichts mehr bewegen (kein Zittern)
+    // Unter der Deadzone wird nicht mehr bewegt — im Spray ist sie fast 0,
+    // damit das Kreuz wirklich auf dem Kopf steht und nicht 3 px davor.
+    const float deadzone = firing ? 0.5f : 3.f;
     if (dist > deadzone) {
         // k: 1..20 Smoothing -> Zeitkonstante ~33ms (schnell) .. ~670ms (butterweich)
         // aimSpeed multipliziert die Ansatzgeschwindigkeit (0.5 = halb, 3 = dreifach)
-        float k    = (30.f / g_cfg.aimSmooth) * g_cfg.aimSpeed * s_smoothMul;
-        float move = dist * (1.f - expf(-k * dt));
+        float move;
+        if (firing && g_cfg.aimSprayLock) {
+            move = dist;                        // volle Korrektur, kein Nachlauf
+        } else {
+            float k    = (30.f / g_cfg.aimSmooth) * g_cfg.aimSpeed * s_smoothMul;
+            move = dist * (1.f - expf(-k * dt));
+        }
         mx = (dx / dist) * move;
         my = (dy / dist) * move;
+    }
+
+    // ── Punch-Vorhaltung (optional, Standard 0) ──────────────────────────────
+    // Greift nur, wenn die Schuesse trotz Lock noch ueber dem Kopf landen:
+    // die Kugelrichtung liegt dann um den Punch neben dem Visier, also muss
+    // die Maus gegen den Punch ziehen. 1.0 = genau eine Punch-Laenge.
+    if (firing && g_cfg.aimPunchComp > 0.f) {
+        float sens = cache.gameSensitivity;
+        if (!(sens > 0.01f && sens < 20.f)) sens = 2.5f;
+        const float degPerCount = 0.022f * sens;
+        const float comp = g_cfg.aimPunchComp > 2.f ? 2.f : g_cfg.aimPunchComp;
+        mx += ( cache.punchAngle.y * comp) / degPerCount;
+        my += (-cache.punchAngle.x * comp) / degPerCount;
     }
 
     float totalX = mx + carryX, totalY = my + carryY;
@@ -130,6 +201,8 @@ bool RunAimbot(const GameCache& cache, const AimCache& aimCache, const UtilCache
     // ── Eigene Mausbewegung hat Vorrang ──────────────────────────────────────
     // Cursor-Delta minus die eigene SendInput-Bewegung = echte User-Bewegung.
     // Bewegt der User selbst, kaempft der AimAssist nicht dagegen an.
+    // WAEHREND EINES SPRAYS gilt das NICHT: sonst schaltet jede kleine
+    // Handbewegung die Kompensation fuer einen Frame ab und der Punch zieht.
     static POINT lastCursor{};
     static int   lastSimX = 0, lastSimY = 0;
     POINT cur;
@@ -142,7 +215,7 @@ bool RunAimbot(const GameCache& cache, const AimCache& aimCache, const UtilCache
     float userDy = (float)(cur.y - lastCursor.y) - lastSimY - (float)extY;
     float userMove = sqrtf(userDx * userDx + userDy * userDy);
     bool  cursorMoved = (cur.x != lastCursor.x || cur.y != lastCursor.y);
-    if (cursorMoved && userMove > 5.f && (ix != 0 || iy != 0)) {
+    if (!firing && cursorMoved && userMove > 5.f && (ix != 0 || iy != 0)) {
         ix = 0;
         iy = 0;   // User faehrt selbst — AimAssist pausiert diesen Frame
     }
@@ -155,6 +228,7 @@ bool RunAimbot(const GameCache& cache, const AimCache& aimCache, const UtilCache
     lastCursor = after;
     lastSimX = ix;
     lastSimY = iy;
+    SteerPing();
     return true;
 }
 
@@ -248,6 +322,7 @@ static bool RunEntityAim(int key, float smooth, float speed, float fov, float he
     st.lastCursor = after;
     st.lastSimX = ix;
     st.lastSimY = iy;
+    SteerPing();
     return true;
 }
 
@@ -338,5 +413,6 @@ bool RunRagebot(const AimCache& aimCache, int scrW, int scrH) {
             rLastShot = now;
         }
     }
+    SteerPing();
     return true;
 }

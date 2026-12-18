@@ -7,6 +7,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 #include "pch.h"
 #include "Theme.h"
+#include "Icons.h"
 
 extern ImFont* g_fontBody;
 extern ImFont* g_fontIcon;
@@ -14,34 +15,52 @@ extern ImFont* g_fontIcon;
 namespace ui {
 
 namespace layout {
-    // Design-Pixel der Referenz (1280x760 @ scale 1), alles * Scale.
-    constexpr float WinW        = 1280.f;
-    constexpr float WinH        = 760.f;
-    constexpr float WinRadius   = 18.f;
-    constexpr float SidebarW    = 210.f;
-    constexpr float SettingsW   = 360.f;
+    // GUI.css: 1320x900, Sidebar 218, Karten 322x72 + #303033 r4.
+    constexpr float WinW        = 1320.f;
+    constexpr float WinH        = 900.f;
+    constexpr float WinRadius   = 6.f;
+    constexpr float SidebarW    = 218.f;
+    constexpr float SettingsW   = 322.f;
 
-    constexpr float CardW       = 340.f;
-    constexpr float CardH       = 150.f;
-    constexpr float CardGap     = 12.f;
-    constexpr float CardRadius  = 16.f;
-    constexpr float GridPad     = 24.f;
+    // Sidebar-Geometrie (Logo 23.5/27, Divider 110, Label 138, Pill 12/268)
+    constexpr float LogoX       = 23.5f;
+    constexpr float LogoY       = 27.f;
+    constexpr float SideDividerY= 110.f;
+    constexpr float SideLabelY  = 138.f;
 
-    constexpr float SettingH    = 50.f;
-    constexpr float SettingGap  = 8.f;
-    constexpr float SettingRad  = 10.f;
+    constexpr float CardW       = 322.f;
+    constexpr float CardH       = 72.f;
+    constexpr float CardGap     = 16.f;
+    constexpr float CardRadius  = 4.f;
+    constexpr float GridPad     = 28.f;
 
-    constexpr float ToggleW     = 44.f;
-    constexpr float ToggleH     = 24.f;
-    constexpr float ThumbD      = 18.f;
+    // Setting-Reihe: 12px-Label links, Control rechts, 37px Pitch.
+    constexpr float SettingH    = 37.f;
+    constexpr float SettingGap  = 0.f;
+    constexpr float SettingRad  = 4.f;
+    constexpr float RowPadX     = 20.f;
+
+    // Toggle 30x17 r9, Thumb 11 r6, Pad 3 (GUI.css "Enabled")
+    constexpr float ToggleW     = 30.f;
+    constexpr float ToggleH     = 17.f;
+    constexpr float ThumbD      = 11.f;
     constexpr float TogglePad   = 3.f;
+
+    // Slider: 3px Track r2, 11px Handle #F1D4D8
+    constexpr float TrackH      = 3.f;
+    constexpr float HandleD     = 11.f;
+
+    // Choice-Chip 27px r5, Key-Chip 87x24 r5
+    constexpr float ChipH       = 27.f;
+    constexpr float KeyW        = 87.f;
+    constexpr float KeyH        = 24.f;
 
     constexpr float PickerW     = 230.f;
     constexpr float PickerPad   = 10.f;
     constexpr float PickerFieldH= 130.f;
     constexpr float PickerStripH= 12.f;
 
-    constexpr float SidePad     = 22.f;
+    constexpr float SidePad     = 12.f;
     constexpr float SideItemH   = 44.f;
     constexpr float SideGap     = 8.f;
 }
@@ -85,6 +104,12 @@ bool ChoiceRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
                int count, float dt);
 bool KeyRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
             const char* label, int* key, int target, float dt);
+// Text-Eingabe (z.B. AutoChat-Modellname). Nutzt ImGui::InputText im Row-Layout.
+bool TextRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
+             const char* label, char* value, int bufSize, float dt);
+// Wie TextRow, aber maskiert (API-Keys).
+bool SecretRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
+               const char* label, char* value, int bufSize, float dt);
 // Farbreihe: Klick auf das Swatch toggelt den Picker (Storage "open").
 bool ColorRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
               const char* label, float* color4, float dt);
@@ -100,18 +125,16 @@ void SetPickerBlock(const ImVec2& min, const ImVec2& max, bool active);
 // Skaliert Design-Pixel mit dem aktuellen Menue-Scale (auch fuer Menu.cpp).
 float Px(float designPx);
 
-// Sidebar-Row (44px): Icon-Glyph + Label, Hover/Active-Ramps.
+// Sidebar-Row (44px): Icon (20x20 Stroke) + Label, Hover/Active-Ramps.
 bool SideItem(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
-              const char* icon, const char* label, bool active, float dt);
+              icons::Id icon, const char* label, bool active, float dt);
 
-// Modul-Karte (340x150): Name, Beschreibung, Toggle oben rechts.
-// Linksklick (Karte oder Toggle) schaltet *enabled um.
-// Rechtsklick gibt true zurueck → Settings-Panel oeffnen/schliessen.
-// selected = Panel fuer dieses Modul ist offen (Akzent-Markierung).
-bool ModuleCard(ImDrawList* dl, const char* id, const ImVec2& pos,
-                float width, float height, const char* name,
-                const char* desc, bool* enabled, float dt,
-                bool selected = false);
+// Master-Switch-Karte (660x72, CSS "Visuals master switch"):
+// Icon-Slab 32x32 r8 links, Titel 14/600 + Sub 11 darunter, Toggle 30x17 rechts.
+// Der einzige AN/AUS-Schalter des Moduls — die Settings stehen darunter.
+bool MasterCard(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
+                const char* name, const char* desc, bool* enabled, float dt,
+                icons::Id icon);
 
 // Pill-Button (Configs etc.)
 bool PillButton(ImDrawList* dl, const char* id, const ImVec2& pos,

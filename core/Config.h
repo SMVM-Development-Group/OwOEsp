@@ -4,6 +4,7 @@
 // Wird roh per fwrite/fread gespeichert → neue Felder NUR am Ende anhaengen,
 // sonst brechen alte Config-Dateien.
 // ─────────────────────────────────────────────────────────────────────────────
+#include <cstdint>
 #include "platform/platform.h"
 
 struct Config {
@@ -95,7 +96,9 @@ struct Config {
     float  distanceOffsetX   = 0.f;
     float  distanceOffsetY   = -30.f;
 
-    int targetFps = 0; // 0 = unlimited (niedrigste Latenz)
+    // 0 = Auto: LimitFps auf Monitor-Refresh + 10% (kein GPU-Spin, kein
+    // Present-Block). >0 = festes Limit. <0 = wirklich unbegrenzt.
+    int targetFps = 0;
 
     // ── Entfernte Features (Ragebot/Spinbot/SkinChanger) — Felder bleiben
     //    fuer Config-Layout-Stabilitaet (Raw-Save). Unbenutzt im Code. ─────────
@@ -157,7 +160,8 @@ struct Config {
     bool  radarBorder        = true;
 
     // ── Performance (NEU — am Ende anhaengen) ─────────────────────────────
-    int   readerHz           = 144;   // Memory-Reader Frequenz (Hz, 144 reicht)
+    int   readerHz           = 240;   // Memory-Reader Frequenz (Hz) — 240 halbiert
+                                      // das Snapshot-Alter gegenueber 144 (2ms vs 3.5ms)
 
     // ── Skeleton / Throw Preview (NEU — am Ende anhaengen) ────────────────
     bool  skeleton           = false;
@@ -168,7 +172,7 @@ struct Config {
 
     // ── Menü-Look (Glutenium-Style — NUR am Ende anhängen) ─────────────────
     int   menuTheme          = 0;     // 0=Dark, 1=Translucent, 2=Crimson, 3=Midnight
-    float menuAccent[4]      = { 0.898f, 0.224f, 0.208f, 1.f }; // #E53935
+    float menuAccent[4]      = { 0.894f, 0.361f, 0.412f, 1.f }; // #E45C69 (GUI.css)
     float menuScale          = 1.0f;
 
     // ── Chicken / Ball Aimbot (NEU — am Ende anhaengen, Raw-Config-Save) ────
@@ -227,7 +231,9 @@ struct Config {
     float aimOvershoot = 10.f;  // Flick-Überschiessen bei Zielwechsel (px)
 
     // ── Overlay-Rendering (NEU — NUR am Ende anhaengen, Raw-Config-Save) ───
-    bool  overlayVsync = true;  // Monitor-Sync (Default an: FPS-schonend, kein Tearing)
+    // Default AUS: das Overlay haengt nicht an derselben Present-Phase wie das
+    // Spiel, Present(1,0) kostet dadurch 1-2 Frames sichtbaren Trail.
+    bool  overlayVsync = false;
 
     // ── Util Radius (NEU — NUR am Ende anhaengen, Raw-Config-Save) ─────────
     bool  utilRadiusEnable = false; // Smoke-/Feuer-Sperrflächen am Boden
@@ -240,7 +246,10 @@ struct Config {
     float throwGroundOffset = 0.f; // -400..+400u
 
     // ── Overlay/Profiler (NEU — NUR am Ende anhaengen, Raw-Config-Save) ────
-    bool  overlayDcomp = false; // DirectComposition+Flip statt Layered+Colorkey (Beta, braucht Neustart)
+    // DirectComposition + FLIP_DISCARD + Waitable-Latency statt Layered/Discard.
+    // AUS per Default: der Flip-Pfad liefert auf manchen Setups ein opakes
+    // schwarzes Vollbild (DWM komponiert das Visual nicht mit Alpha). Opt-in.
+    bool  overlayDcomp = false;
     bool  showProfiler = false; // Leistungs-Overlay: FPS/Frame/CPU/DrawCalls/RAM
 
     // ── Diagnose (NEU — Ende anhaengen) ─────────────────────────────────────
@@ -289,9 +298,9 @@ struct Config {
     float arrowEspSize          = 9.f;   // 4..30 px Pfeilgröße
 
     // ── Ganzkarten-Radar (NEU — NUR am Ende anhaengen, Raw-Config-Save) ─────
-    // Echte CS2-Karte als Bild (radar/<map>.png + maps.json neben der EXE,
-    // Quelle: boltobserv-Projekt — siehe radar/README.txt). Fällt automatisch
-    // auf den lokalen Radar zurück, wenn Bild/Meta fehlen.
+    // Echte CS2-Karte als Bild (Assets sind in der EXE eingebettet, Quelle:
+    // boltobserv-Projekt; Fallback: radar/<map>.png + maps.json neben der EXE).
+    // Fällt automatisch auf den lokalen Radar zurück, wenn Bild/Meta fehlen.
     bool  radarFull       = true;   // Ganzkarte statt lokalem Radar
     bool  radarFullRotate = false;  // mit Blickrichtung drehen (Spieler zentriert)
     bool  radarFullBomb   = true;   // C4 auf der Karte markieren
@@ -325,6 +334,97 @@ struct Config {
     // exakt erhalten (kein Aim-Drift).
     bool  smoothAimEnable   = false;
     float smoothAimSoftness = 88.f; // 60..97 % — hoeher = weicher (laengerer Fade)
+
+    // ── Bhop v2: Auto-Strafe (NEU — NUR am Ende anhaengen, Raw-Config-Save) ──
+    // Waehrend des Sprungs uebernimmt der Bhop-Thread A/D + Maus-Yaw und haelt
+    // die Geschwindigkeit im Air-Accel-Arbeitspunkt → Speed-Aufbau pro Hop.
+    // px→Grad wird zur Laufzeit selbst gemessen (keine Sens-Einstellung).
+    bool  bhopAutoStrafe     = true;
+    float bhopStrafeStrength = 90.f; // 40..130 % — Drehrate/Strafe-Haerte
+
+    // ── Triggerbot Wallbang (NEU — NUR am Ende anhaengen, Raw-Config-Save) ──
+    // Feuert auch, wenn das Fadenkreuz auf einem Gegner HINTER einer duennen
+    // Wand liegt: eigener Knochen-Ray (Crosshair wirklich auf dem Modell) +
+    // Wandstaerke-Messung entlang des Strahls aus den Map-Kollisions-Bins
+    // (MapCollision::PointInWall, 4u-Sampling). Geschossen wird NUR, wenn
+    // mindestens eine Wand im Weg ist und die dickste <= MaxDicke ist —
+    // sonst kein Blind-Schuss durch Beton.
+    bool triggerbotWallbang         = true; // Wallbang wenn moeglich
+    int  triggerbotWallbangMaxThick = 32;   // max. Wandstaerke entlang des
+                                            // Strahls in Units (8..96)
+
+    // ── AutoChat (NEU — NUR am Ende anhaengen, Raw-Config-Save) ─────────────
+    // Persona-Chatbot: liest CS2s console.log (Startoption -condebug) und
+    // antwortet per Tastatur-Simulation im Team-/All-Chat. Mit Internet-KI
+    // (Groq/Gemini/OpenRouter per Free-API-Key oder eigener Endpoint); ohne
+    // Key/Netz greifen die lokalen Persona-Textbausteine.
+    bool  autoChatEnable           = false;
+    int   autoChatPersonality      = 0;      // 0=Friendly, 1=Angry, 2=Toxic
+    char  autoChatName[32]         = "OwO-GPT"; // "Modellname" der Persona
+    bool  autoChatIntro            = true;   // Vorstellung bei Rundenstart
+    bool  autoChatIntroEveryRound  = true;   // sonst nur einmal pro Aktivierung
+    bool  autoChatReplyTeam        = true;   // auf Team-Chat antworten
+    bool  autoChatReplyAll         = false;  // auf All-Chat antworten
+    int   autoChatChance           = 80;     // Antwortchance 0..100 %
+    int   autoChatCooldownMs       = 4000;   // Mindestabstand zwischen Nachrichten
+    bool  autoChatWaitStationary   = true;   // nicht waehrend Bewegung/Jump senden
+    char  autoChatLogPath[260]     = "";     // leer = auto (neben cs2.exe suchen)
+
+    // Internet-KI. Faellt bei Netzwerk-/Rate-Limit-/Key-Fehlern automatisch
+    // auf die lokalen Persona-Textbausteine zurueck.
+    // Provider: 0=Pollinations (ohne Key), 1=Groq, 2=Gemini, 3=OpenRouter,
+    //           4=Eigener OpenAI-kompatibler Endpoint (autoChatAiUrl).
+    bool  autoChatUseAI            = true;   // echte KI-Antworten aus dem Netz
+    char  autoChatAiModel[32]      = "";     // leer = Default des Anbieters
+    int   autoChatAiProvider       = 1;      // Default: Groq (Free-Key)
+    char  autoChatAiKey[192]       = "";     // Free-API-Key
+    char  autoChatAiUrl[192]       = "";     // nur fuer Provider 4
+
+    // ── Anti Recoil (NEU — NUR am Ende anhaengen, Raw-Config-Save) ──────────
+    // Echtes, waffen-spezifisches Spray-Muster (features/AntiRecoil.cpp).
+    // Pro Schuss wird genau das Delta der aktuell gehaltenen Waffe bewegt.
+    bool  antiRecoilEnable        = false;
+    float antiRecoilSensitivity   = 0.f;   // 0 = automatisch aus dem Spiel
+    float antiRecoilStrength      = 100.f; // 0..150 %
+    float antiRecoilXScale        = 1.0f;  // 0.5..2.0 (horizontaler Feinabgleich)
+    float antiRecoilYScale        = 1.0f;  // 0.5..2.0 (vertikaler Feinabgleich)
+    float antiRecoilHumanize      = 15.f;  // 0..100 % Mikro-Jitter
+    int   antiRecoilMaxShots      = 0;     // 0 = ganzes Muster
+    bool  antiRecoilShowIndicator = true;  // Muster-/Status-Anzeige unten links
+
+    // ── Layout-Revision (NEU — NUR am Ende anhaengen) ───────────────────────
+    // Alte Configs kennen dieses Feld nicht; LoadConfig erkennt das an der
+    // Dateigroesse und zieht die Present-Defaults einmalig nach (sonst
+    // ueberschreibt eine alte .cfg die neuen Lag-Defaults).
+    uint32_t cfgRev = 5; // 5 = Triggerbot-Vis-Doppelcheck aus (Crosshair-ID reicht)
+                         // 4 = DComp aus (Layered-Default), VSync aus, Reader 240
+
+    // ── Aim/RCS-Koordination (NEU — NUR am Ende anhaengen) ──────────────────
+    // true = Recoil/Anti-Recoil halten still, solange ein Aim-Modul ein Ziel
+    // fuehrt (siehe AimSteeringActive in features/Aimbot.h).
+    bool  recoilAimComp = true;
+
+    // ── Welt-Partikel (NEU — NUR am Ende anhaengen) ─────────────────────────
+    // Schnee / Glow-Bubbles / Regen als Weltobjekte (features/WorldParticles).
+    bool  worldParticlesEnable  = false;
+    int   worldParticlesMode    = 0;    // 0 = Schnee, 1 = Bubbles, 2 = Regen
+    int   worldParticlesDensity = 70;   // Partikel im Radius (10..300)
+    float worldParticlesSize    = 2.5f; // Basisgroesse in px (0.5..12)
+    float worldParticlesSpeed   = 1.f;  // Fallgeschwindigkeit (0.1..4)
+    float worldParticlesRadius  = 750.f;// Wirkradius um den Spieler (150..2500)
+    bool  worldParticlesGlow    = true; // weicher Glow-Schein um jedes Partikel
+    float worldParticlesDrift   = 1.f;  // Wind/Seitendrift (0..4)
+    float worldParticlesColor[4] = { 0.92f, 0.95f, 1.f, 1.f };
+
+    // ── Aim im Spray (NEU — NUR am Ende anhaengen) ──────────────────────────
+    // Spray-Lock: solange m_iShotsFired > 0, geht die Aim-Korrektur voll durch
+    // (kein Tiefpass, kein Jitter, kein User-Override). Ohne das laeuft das
+    // Kreuz dem steigenden Punch hinterher -> "Schuesse gehen ueber den Kopf".
+    bool  aimSprayLock = true;
+    // Zusaetzliche Punch-Vorhaltung (0 = aus): nur noetig, wenn die Schuesse
+    // trotz Lock noch ueber dem Ziel landen — dann liegt die Kugelrichtung um
+    // den Punch neben dem Visier. 1.0 = genau eine Punch-Laenge.
+    float aimPunchComp = 0.f;
 };
 
 // Config speichern/laden (rohes Struct → PixelMommySense.cfg)

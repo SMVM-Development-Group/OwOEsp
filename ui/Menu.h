@@ -32,3 +32,8 @@ void RenderMenu();
 
 // Theme/Akzent/Scale aus g_cfg anwenden (nach LoadConfig oder live im Client-View)
 void ApplyMenuThemeFromConfig();
+
+// Preview-Harness: Kategorie/Modul ohne Maus-Events setzen.
+void PreviewSelectCategory(int index);
+void PreviewSelectModule(int index);
+void PreviewSelectView(int index);

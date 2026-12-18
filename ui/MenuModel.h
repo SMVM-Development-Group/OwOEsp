@@ -6,21 +6,23 @@
 // Alle Zeiger zeigen direkt auf g_cfg — kein zweiter State.
 // ─────────────────────────────────────────────────────────────────────────────
 #include "pch.h"
+#include "Icons.h"
 #include <vector>
 
 namespace ui {
 
-enum class SettingType : int { Bool, Float, Int, Choice, Color, Key };
+enum class SettingType : int { Bool, Float, Int, Choice, Color, Key, Text, Secret };
 
 struct SettingDef {
     SettingType        type;
     const char*        label;
-    void*              ptr;        // bool* / float* / int* / float[4]*
+    void*              ptr;        // bool* / float* / int* / float[4]* / char*
     float              mn = 0.f, mx = 1.f;
     const char*        fmt = "%.1f";
     const char* const* options = nullptr; // Choice
     int                optCount = 0;
     int                keyTarget = 0;      // Key (1=triggerbot, 2=aim)
+    int                textMax = 0;        // Text (Puffergroesse inkl. '\0')
 };
 
 struct ModuleDef {
@@ -32,7 +34,7 @@ struct ModuleDef {
 
 struct CategoryDef {
     const char*             name;
-    const char*             icon;           // Icon-Font-Glyph
+    icons::Id               icon;           // Stroke-Glyph (ui/Icons.h)
     std::vector<ModuleDef>  modules;
 };
 

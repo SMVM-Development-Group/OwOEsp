@@ -1,0 +1,12 @@
+{
+  "de_ancient": { "res": 4.26, "offx": 2590, "offy": 2520 },
+  "de_anubis": { "res": 5.25, "offx": 2830, "offy": 2030 },
+  "de_cache": { "res": 5.54, "offx": 2020, "offy": 2390 },
+  "de_dust2": { "res": 4.40, "offx": 2470, "offy": 1255 },
+  "de_inferno": { "res": 4.91, "offx": 2090, "offy": 1150 },
+  "de_mirage": { "res": 5.02, "offx": 3240, "offy": 3410 },
+  "de_nuke": { "res": 6.98, "offx": 3290, "offy": 5990 },
+  "de_overpass": { "res": 5.18, "offx": 4830, "offy": 3540 },
+  "de_vertigo": { "res": 4.96, "offx": 3890, "offy": 3800 },
+  "de_train": { "res": 4.74, "offx": 2730, "offy": 2360 }
+}

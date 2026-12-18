@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include <cfloat>
+#include <cctype>
 
 #ifdef _WIN32
 // Einzige stb-Implementation auf Windows (MenuAssets nutzt dort WIC).
@@ -34,8 +35,10 @@ extern FILE* g_logFile;
 //
 // Externe Radars im UC-Stil rendern die Karte aus den Overview-Daten: pro Map
 // ein Radar-Bild + Transform (Spielunits pro Pixel + Ursprungs-Offset). Wir
-// nutzen die gepflegten CS2-Radars des boltobserv-Projekts (radar/<map>.png,
-// 2048px, Koordinatenraum 1024px) + radar/maps.json mit res/offx/offy.
+// nutzen die gepflegten CS2-Radars des boltobserv-Projekts (2048px,
+// Koordinatenraum 1024px). Die Assets stecken als RCDATA in der EXE
+// (resources/RadarAssets.rc, per tools/gen_radar_assets.ps1 aus radar\ erzeugt);
+// Fallback: radar/<map>.png + maps.json neben der EXE (Linux: Datei-Weg).
 //
 // Welt → Bild (boltobserv-Meta): x_img = (wx + offx) / res,
 //                               y_img = 1024 − (wy + offy) / res
@@ -97,6 +100,47 @@ bool ReadFileBytes(const std::string& path, std::string& out) {
     fclose(f);
     out.resize(rd);
     return rd != 0;
+}
+
+#ifdef _WIN32
+// RCDATA aus der eigenen EXE (resources/RadarAssets.rc): "MAPS.JSON",
+// "DE_DUST2.PNG"… ACHTUNG: rc.exe (v145) speichert String-Namen INKLUSIVE
+// der Anführungszeichen und in GROSSSCHRIFT (verifiziert per EnumResource-
+// Names) — der Lookup braucht deshalb genau die Form "\"NAME\"" in Upper.
+const char* EmbeddedAsset(const std::string& name, DWORD& outSize) {
+    char key[136];
+    const size_t n = name.size();
+    if (n == 0 || n + 3 > sizeof(key)) return nullptr;
+    key[0] = '"';
+    for (size_t i = 0; i < n; ++i) key[1 + i] = (char)toupper((unsigned char)name[i]);
+    key[1 + n] = '"';
+    key[2 + n] = '\0';
+    HRSRC hRes = FindResourceA(nullptr, key, MAKEINTRESOURCEA(10)); // RT_RCDATA
+    if (!hRes) return nullptr;
+    HGLOBAL hGlob = LoadResource(nullptr, hRes);
+    if (!hGlob) return nullptr;
+    const DWORD size = SizeofResource(nullptr, hRes);
+    const char* data = (const char*)LockResource(hGlob);
+    if (!data || size == 0) return nullptr;
+    outSize = size;
+    return data;
+}
+#endif
+
+// Asset laden: erst eingebettet (Windows), dann Datei neben der EXE (radar/).
+// *embedded (optional) meldet die Quelle fuers Log.
+bool ReadAsset(const std::string& resName, const std::string& filePath,
+               std::string& out, bool* embedded = nullptr) {
+#ifdef _WIN32
+    DWORD sz = 0;
+    if (const char* p = EmbeddedAsset(resName, sz)) {
+        out.assign(p, (size_t)sz);
+        if (embedded) *embedded = true;
+        return true;
+    }
+#endif
+    if (embedded) *embedded = false;
+    return ReadFileBytes(filePath, out);
 }
 
 // Zahl zu "key": innerhalb des Map-Objekts lesen (bewusst kein JSON-Parser —
@@ -194,8 +238,8 @@ void EnsureLoaded(const std::string& map, uint32_t now) {
     const std::string base = ExeDir() + "radar/";
     if (!g_info.ok) {
         std::string json;
-        if (!ReadFileBytes(base + "maps.json", json)) {
-            if (newMap) printf("[radar] radar/maps.json fehlt — lokaler Radar bleibt aktiv\n");
+        if (!ReadAsset("maps.json", base + "maps.json", json)) {
+            if (newMap) printf("[radar] maps.json weder eingebettet noch in radar/ — lokaler Radar bleibt aktiv\n");
             return;
         }
         const std::string key = "\"" + map + "\"";
@@ -217,12 +261,14 @@ void EnsureLoaded(const std::string& map, uint32_t now) {
     }
     if (!g_tex) {
         std::string bytes;
-        if (!ReadFileBytes(base + map + ".png", bytes)) {
-            if (newMap) printf("[radar] Bild fehlt: radar/%s.png\n", map.c_str());
+        bool emb = false;
+        if (!ReadAsset(map + ".png", base + map + ".png", bytes, &emb)) {
+            if (newMap) printf("[radar] Bild fehlt: %s.png (weder eingebettet noch radar/)\n", map.c_str());
             return;
         }
         if (LoadTexFromMemory(bytes))
-            printf("[radar] %s geladen (res=%.2f off=%.0f,%.0f)\n", map.c_str(), g_info.res, g_info.offx, g_info.offy);
+            printf("[radar] %s geladen (res=%.2f off=%.0f,%.0f%s)\n", map.c_str(), g_info.res, g_info.offx, g_info.offy,
+                   emb ? ", embedded" : ", Datei");
         else
             printf("[radar] Bild/Textur fehlgeschlagen: %s\n", map.c_str());
     }

@@ -5,14 +5,20 @@
 #include "../core/Input.h"
 #include "../features/Offsets.h"
 #include "../features/Cache.h"
+#include "../features/Reader.h"
 #include "../features/ESP.h"
 #include "../features/Aimbot.h"
 #include "../features/Recoil.h"
+#include "../features/AntiRecoil.h"
 #include "../features/Triggerbot.h"
 #include "../features/CoordinateSaver.h"
+#include "../features/MapCollision.h"
+#include "../features/WorldParticles.h"
 #include "../ui/Menu.h"
 #ifdef _WIN32
 #include <dcomp.h>  // DirectComposition (optionaler Transparenz-Pfad)
+#include <dwmapi.h> // DWM-Chrome (Rahmen/Schatten) abschalten
+#pragma comment(lib, "dwmapi.lib")
 #include <psapi.h>  // Profiler: RAM-Verbrauch
 #pragma comment(lib, "dcomp.lib")
 #pragma comment(lib, "psapi.lib")
@@ -23,6 +29,21 @@
 static IDCompositionDevice* g_dcompDev    = nullptr;
 static IDCompositionTarget* g_dcompTarget = nullptr;
 static IDCompositionVisual* g_dcompVisual = nullptr;
+// Waitable-Latency-Handle der Composition-Swapchain: blockiert den Frame,
+// bevor gerendert wird, damit DXGI nie eine unsichtbare Frame in die Queue
+// legt (BufferCount=2 + kein Wait = bis zu 1 Frame Extra-Latenz).
+static HANDLE               g_frameWait   = nullptr;
+// Eingefrorener Render-Pfad: wird EINMAL beim Swapchain-Bau gesetzt. Alles
+// danach (Clear-Alpha, ResizeBuffers, ExStyle, Profiler-Label) liest diesen
+// Wert — NICHT g_cfg.overlayDcomp. Sonst kippt ein Config-Load mitten im
+// Laufen den Pfad und das Overlay wird schwarz (Clear-Alpha 1 auf einem
+// DComp-Visual) bzw. ResizeBuffers mit falscher Buffer-Zahl schlaegt fehl.
+static bool                 g_renderDcomp = false;
+#endif
+#ifndef _WIN32
+// Linux nutzt immer den GL-Pfad; der Name existiert nur, damit die
+// gemeinsamen Profiler-/Helper-Strings kompilieren.
+static constexpr bool       g_renderDcomp = false;
 #endif
 
 // ── Profiler (nur aktiv wenn showProfiler — sonst Null Kosten) ──────────────
@@ -64,7 +85,7 @@ namespace {
         auto rms = [](long long us) { return (double)us / 1000.0; };
         char lines[11][96];
         snprintf(lines[0], sizeof(lines[0]), "Renderer  [%s]",
-                 g_cfg.overlayDcomp ? "DComp/Flip" : "Layered/Discard");
+                 g_renderDcomp ? "DComp/Flip" : "Layered/Discard");
         snprintf(lines[1], sizeof(lines[1]), "FPS: %.0f", avg > 0.001 ? 1000.0 / avg : 0.0);
         snprintf(lines[2], sizeof(lines[2]), "Frame: %.2f ms (worst %.2f, 1%%low %.2f)",
                  avg, worst, second);
@@ -154,6 +175,12 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     switch (msg) {
+    // Kein Hintergrund-Pinsel: das Fenster darf NIE selbst schwarz fuellen.
+    // Bei DComp/Flip kommt der Inhalt ausschliesslich aus dem Visual; faellt
+    // die Komposition aus, bleibt der Desktop sichtbar statt eines schwarzen
+    // Vollbild-Rechtecks.
+    case WM_ERASEBKGND:
+        return 1;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -193,6 +220,25 @@ static BOOL CALLBACK FindGameWnd(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
+// ── DWM-Chrome hart aus ──────────────────────────────────────────────────────
+// Windows 11 zeichnet um jedes Top-Level-Fenster einen 1-px-Rahmen in
+// Akzentfarbe, dazu Schatten und runde Ecken. Ueber einem Vollbild-Spiel ist
+// dieser Rahmen der weisse Rand am Bildschirmrand. Border-Color=NONE,
+// NC-Rendering aus und Corner-Preference=DONOTROUND nehmen ihn an der Wurzel.
+static void DisableDwmChrome(HWND hwnd) {
+    if (!hwnd) return;
+    DWORD policy = DWMNCRP_DISABLED;
+    DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
+#ifdef DWMWA_BORDER_COLOR
+    COLORREF none = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none, sizeof(none));
+#endif
+#ifdef DWMWA_WINDOW_CORNER_PREFERENCE
+    DWORD corner = DWMWCP_DONOTROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+#endif
+}
+
 bool CreateOverlay(HINSTANCE inst) {
     FindWindowCtx fwc{ g_mem.Pid(), nullptr };
     EnumWindows(FindGameWnd, (LPARAM)&fwc);
@@ -205,7 +251,7 @@ bool CreateOverlay(HINSTANCE inst) {
     wc.hInstance     = inst;
     wc.hIcon         = LoadIcon(inst, MAKEINTRESOURCE(1)); // app.ico (AppIcon.rc)
     wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)CreateSolidBrush(RGB(0, 0, 0));
+    wc.hbrBackground = nullptr; // siehe WM_ERASEBKGND: nie selbst malen
     wc.lpszClassName = L"PixelMommySenseOverlay";
     RegisterClassEx(&wc);
 
@@ -215,7 +261,9 @@ bool CreateOverlay(HINSTANCE inst) {
 
     // DComp braucht KEIN Layered (echte Alpha-Komposition); Legacy braucht
     // Layered+Colorkey. Rest identisch (Topmost, Transparent, NoActivate).
-    DWORD exStyle = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    // TOOLWINDOW: kein Taskbar-Eintrag, kein Alt-Tab, und DWM laesst das
+    // Fenster komplett in Ruhe (kein Rahmen, kein Schatten).
+    DWORD exStyle = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     if (!g_cfg.overlayDcomp) exStyle |= WS_EX_LAYERED;
 
     g_overWnd = CreateWindowEx(
@@ -225,6 +273,12 @@ bool CreateOverlay(HINSTANCE inst) {
         nullptr, nullptr, inst, nullptr);
 
     if (!g_overWnd) return false;
+
+    // DWM-Chrome hart abschalten. Windows 11 zeichnet um jedes Top-Level-Fenster
+    // einen 1-px-Rahmen in Akzentfarbe — ueber einem Vollbild-Spiel ist das der
+    // weisse Rand am Bildschirmrand. Border-Color=NONE + NC-Rendering aus +
+    // keine runden Ecken entfernen ihn an der Wurzel.
+    DisableDwmChrome(g_overWnd);
     if (!g_cfg.overlayDcomp)
         SetLayeredWindowAttributes(g_overWnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
 
@@ -264,8 +318,19 @@ static bool AttachComposition(int sw, int sh) {
         sd1.Scaling = DXGI_SCALING_STRETCH;
         sd1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         sd1.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-        sd1.Flags = 0;
+        sd1.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         hr = factory->CreateSwapChainForComposition(g_d3dDev, &sd1, nullptr, &sc1);
+    }
+    // Queue-Tiefe auf 1: Present kehrt erst zurueck, wenn ein Buffer frei ist.
+    if (SUCCEEDED(hr)) {
+        IDXGISwapChain2* sc2 = nullptr;
+        if (SUCCEEDED(sc1->QueryInterface(IID_PPV_ARGS(&sc2)))) {
+            sc2->SetMaximumFrameLatency(1);
+            g_frameWait = sc2->GetFrameLatencyWaitableObject();
+            sc2->Release();
+        }
+        if (!g_frameWait)
+            printf("[dcomp] kein Waitable-Latency-Handle — Queue bleibt bei 2\n");
     }
     if (SUCCEEDED(hr)) hr = DCompositionCreateDevice(dxgiDev, IID_PPV_ARGS(&g_dcompDev));
     if (SUCCEEDED(hr)) hr = g_dcompDev->CreateTargetForHwnd(g_overWnd, TRUE, &g_dcompTarget);
@@ -291,7 +356,41 @@ static bool AttachComposition(int sw, int sh) {
     return ok;
 }
 
+static bool CreateLegacySwapChain() {
+    // Bewährt: DISCARD + LWA_COLORKEY (Flip bricht die Transparenz auf
+    // Layered-Windows — schwarzes Overlay). FPS-Schutz kommt aus dem
+    // Present-Cap (Refresh + 10%) statt aus VSync.
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount       = 1;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow      = g_overWnd;
+    sd.SampleDesc.Count  = 1;
+    sd.Windowed          = TRUE;
+    sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
+    sd.Flags             = 0;
+
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
+        D3D11_SDK_VERSION, &sd, &g_swapChain, &g_d3dDev, nullptr, &g_d3dCtx);
+    return SUCCEEDED(hr);
+}
+
+// Laufzeit-Fallback: ExStyle auf Layered umstellen (das Fenster existiert
+// bereits, deshalb unsichtbar umschalten — sonst zeigt DWM eine alte Kopie).
+static void ApplyLayeredStyle() {
+    SetWindowLong(g_overWnd, GWL_EXSTYLE,
+                  WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+                  WS_EX_TOOLWINDOW | WS_EX_LAYERED);
+    SetLayeredWindowAttributes(g_overWnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
+    DisableDwmChrome(g_overWnd);
+    ShowWindow(g_overWnd, SW_HIDE);
+    ShowWindow(g_overWnd, SW_SHOW);
+}
+
 bool CreateD3D11() {
+    g_renderDcomp = g_cfg.overlayDcomp;
     if (g_cfg.overlayDcomp) {
         // DComp-Pfad: Device ohne Swapchain, dann Composition-Swapchain.
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
@@ -302,27 +401,20 @@ bool CreateD3D11() {
 
         RECT rc{ 0, 0, 1920, 1080 };
         if (g_gameWnd) GetClientRect(g_gameWnd, &rc);
-        if (!AttachComposition(rc.right - rc.left, rc.bottom - rc.top))
-            return false; // Fallback: neu starten mit overlayDcomp=false
+        if (!AttachComposition(rc.right - rc.left, rc.bottom - rc.top)) {
+            // Kein Abbruch mehr: Layered laesst sich im selben Prozess
+            // nachruesten, Config-Wert wird mitgesetzt (Menu zeigt den
+            // tatsaechlichen Pfad).
+            printf("[dcomp] Setup fehlgeschlagen — Fallback auf Layered/Discard\n");
+            g_cfg.overlayDcomp = false;
+            g_renderDcomp = false;
+            if (g_d3dCtx) { g_d3dCtx->Release(); g_d3dCtx = nullptr; }
+            if (g_d3dDev) { g_d3dDev->Release(); g_d3dDev = nullptr; }
+            ApplyLayeredStyle();
+            if (!CreateLegacySwapChain()) return false;
+        }
     } else {
-        // Bewährt: DISCARD + LWA_COLORKEY (Flip bricht die Transparenz auf
-        // Layered-Windows — schwarzes Overlay). FPS-Schutz kommt aus VSync +
-        // Foreground-Skip statt aus dem Swap-Modell.
-        DXGI_SWAP_CHAIN_DESC sd{};
-        sd.BufferCount       = 1;
-        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        sd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.OutputWindow      = g_overWnd;
-        sd.SampleDesc.Count  = 1;
-        sd.Windowed          = TRUE;
-        sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
-        sd.Flags             = 0;
-
-        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-        HRESULT hr = D3D11CreateDeviceAndSwapChain(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
-            D3D11_SDK_VERSION, &sd, &g_swapChain, &g_d3dDev, nullptr, &g_d3dCtx);
-        if (FAILED(hr)) return false;
+        if (!CreateLegacySwapChain()) return false;
     }
 
     ID3D11Texture2D* bb = nullptr;
@@ -337,6 +429,7 @@ void CleanupD3D11() {
     if (g_dcompDev)    { g_dcompDev->Release();    g_dcompDev    = nullptr; }
     if (g_rtv)       { g_rtv->Release();       g_rtv       = nullptr; }
     if (g_swapChain) { g_swapChain->Release(); g_swapChain = nullptr; }
+    if (g_frameWait) { CloseHandle(g_frameWait); g_frameWait = nullptr; }
     if (g_d3dCtx)    { g_d3dCtx->Release();    g_d3dCtx    = nullptr; }
     if (g_d3dDev)    { g_d3dDev->Release();    g_d3dDev    = nullptr; }
 }
@@ -344,7 +437,7 @@ void CleanupD3D11() {
 // ── RTV nach Resize neu erzeugen ──────────────────────────────────────────────
 static void RecreateRTV(int w, int h) {
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
-    if (g_cfg.overlayDcomp)
+    if (g_renderDcomp)
         g_swapChain->ResizeBuffers(2, (UINT)w, (UINT)h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
     else
         g_swapChain->ResizeBuffers(1, (UINT)w, (UINT)h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
@@ -384,15 +477,98 @@ static void LimitFps(int targetFps) {
     const auto now = HrClock::now();
     if (next < now) next = now; // hinterher: Slots überspringen, nicht aufholen
 
-    // Grob bis kurz vor die Deadline schlafen (Sleep ist ~1ms ungenau),
-    // Rest spinnen — landet präzise auf der absoluten Deadline.
-    constexpr auto spinBudget = std::chrono::microseconds(1500);
-    if (next - now > spinBudget)
-        std::this_thread::sleep_until(next - spinBudget);
-    while (HrClock::now() < next) {
-        YieldProcessor();
-    }
+    // Reiner Sleep auf die absolute Deadline. Der frühere 1.5-ms-Spin vor der
+    // Deadline hat bei 264 fps ~40 % eines Kerns verbrannt und dem Spiel den
+    // Tick geklaut (Movement fühlt sich zäh an). Ein Overlay braucht keine
+    // Mikrosekunden-Präzision — ±1 ms Jitter ist unsichtbar.
+    std::this_thread::sleep_until(next);
     next += period;
+}
+
+// ── Auto-Cap: Refresh + 10% ─────────────────────────────────────────────────
+// Ohne VSync war der Default vorher "unlimited" — Present(0,0) im
+// Dauerfeuer spammt die GPU (1000+ FPS auf einem transparenten Overlay).
+// Refresh + 10% haelt den Present-Queue leer, ohne Busy-Spin am Kern.
+#ifdef _WIN32
+static int MonitorHzCached() {
+    static int   hz   = 0;
+    static DWORD last = 0;
+    DWORD now = GetTickCount();
+    if (hz == 0 || now - last > 2000) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        hz = (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+              dm.dmDisplayFrequency >= 24)
+             ? (int)dm.dmDisplayFrequency : 144;
+        last = now;
+    }
+    return hz;
+}
+#else
+static int MonitorHzCached() {
+    static int hz = 0;
+    if (hz == 0) {
+        if (GLFWwindow* w = OwO_GetGLFWWindow()) {
+            if (GLFWmonitor* m = glfwGetWindowMonitor(w) ? glfwGetWindowMonitor(w)
+                                                         : glfwGetPrimaryMonitor()) {
+                if (const GLFWvidmode* vm = glfwGetVideoMode(m))
+                    hz = vm->refreshRate > 0 ? vm->refreshRate : 144;
+            }
+        }
+        if (hz == 0) hz = 144;
+    }
+    return hz;
+}
+#endif
+
+static int EffectiveFpsCap() {
+    if (g_cfg.targetFps != 0) return g_cfg.targetFps; // <0 = unbegrenzt
+    const int hz = MonitorHzCached();
+    // Layered-Pfad: genau Monitor-Takt, KEIN +10 % mehr. Ein Present-Rhythmus,
+    // der nicht im Raster der DWM-Komposition liegt, laesst den Composer
+    // unguenstig takten — das Spiel bekommt dann sichtbar Input-Delay.
+    // DComp/Flip kann den Extra-Puffer billig wegstecken.
+    return g_renderDcomp ? hz + hz / 10 : hz;
+}
+
+// ── Geometrie-Frische ────────────────────────────────────────────────────────
+// Bones/Origins kommen aus dem Snapshot (bis ~7ms alt), die ViewMatrix wird
+// jeden Frame frisch gelesen. Beim Kameraschwenk projiziert das ALTE Welt-
+// Geometrie mit NEUER Matrix — genau der klassische External-Trail. Ein Read
+// pro Pawn (Node-Pointer + 12 Byte Origin) verankert die Box am echten Modell;
+// die Bones verschieben sich starr mit dem Delta mit (kein zweiter Bone-Read).
+static void RefreshPlayerOrigins(GameCache& cache) {
+    if (!g_mem.IsValid() || !schemas::m_pGameSceneNode || !schemas::m_vecAbsOrigin)
+        return;
+    const uint32_t ageNow = GetTickCount() - cache.stampMs;
+    if (ageNow < 3) return; // Snapshot frisch genug — Reads sparen
+
+    for (int i = 0; i < cache.playerCount && i < MAX_PLAYERS; i++) {
+        PlayerData& p = cache.players[i];
+        if (!p.pawnAddr || !p.alive) continue;
+
+        const uintptr_t node = g_mem.Read<uintptr_t>(p.pawnAddr + schemas::m_pGameSceneNode);
+        if (!node) continue;
+        const Vector3 fresh = g_mem.Read<Vector3>(node + schemas::m_vecAbsOrigin);
+        if (!std::isfinite(fresh.x) || !std::isfinite(fresh.y) || !std::isfinite(fresh.z))
+            continue;
+        if (fresh.x == 0.f && fresh.y == 0.f && fresh.z == 0.f) continue; // Read verfehlt
+
+        const Vector3 d{ fresh.x - p.worldOrigin.x,
+                         fresh.y - p.worldOrigin.y,
+                         fresh.z - p.worldOrigin.z };
+        // Respawn/Teleport nicht mitschleifen: dann bleibt der Snapshot-Frame.
+        if (fabsf(d.x) + fabsf(d.y) + fabsf(d.z) > 512.f) continue;
+
+        p.worldOrigin = fresh;
+        for (int b = 0; b < kBoneCount; b++) {
+            p.boneWorld[b].x += d.x;
+            p.boneWorld[b].y += d.y;
+            p.boneWorld[b].z += d.z;
+        }
+        // Delta ist jetzt "jetzt" — PredictPos wuerde sonst doppelt vorlaufen.
+        p.velocity = {};
+    }
 }
 
 // ── Frame-Inhalt: Snapshot + alle Module ──────────────────────────────────────
@@ -415,14 +591,18 @@ static void RenderFrameContent(int scrW, int scrH) {
         Matrix4x4 vmFresh = g_mem.Read<Matrix4x4>(g_client + offsets::dwViewMatrix);
         if (vmFresh.m[3][3] != 0.f) cache.vm = vmFresh; // sonst Snapshot-Matrix behalten
     }
-    // Blickrichtung ebenfalls frisch: Arrow-ESP, Radar-ViewCone und drehendes
-    // Ganzkarten-Radar hängen direkt an der aktuellen Yaw — aus dem Snapshot
-    // (bis ~7 ms alt) würden die Richtungen beim Kamera-Flick nachhinken.
-    if (cache.valid && g_mem.IsValid() && g_client && offsets::dwViewAngles) {
-        Vector3 va = g_mem.Read<Vector3>(g_client + offsets::dwViewAngles);
-        if (va.y > -720.f && va.y < 720.f && va.x > -90.5f && va.x < 90.5f)
+    // Blickrichtung frisch: Arrow-ESP / Radar-Cone. ReadViewAngles faellt auf
+    // den Global-Alias dwCSGOInput+0x688 zurueck (RVA-Abstand in client.dll),
+    // wenn dwViewAngles nach einem Update noch stale ist.
+    if (cache.valid && g_mem.IsValid() && g_client) {
+        Vector3 va{};
+        if (ReadViewAngles(va))
             cache.localViewAngles = va;
     }
+
+    // Origins gegen den Snapshot-Lag auffrischen (Boxes kleben am Modell).
+    if (cache.valid)
+        RefreshPlayerOrigins(cache);
     const AimCache&    aimCache     = snap.aim;
     const GroundCache& groundCache  = snap.ground;
     const EntAimCache& chickenCache = snap.chicken;
@@ -432,6 +612,11 @@ static void RenderFrameContent(int scrW, int scrH) {
     // ── HUD (Fadenkreuz + Aim-FOV-Kreise): laeuft IMMER — haengt bewusst
     //    NICHT am ESP-Master, sonst verschwinden sie mit „ESP aus". ─────────
     DrawHudOverlay(scrW, scrH);
+
+    // ── Welt-Partikel (Schnee/Bubbles/Regen): hinter allem anderen Overlay ──
+    if (cache.valid) {
+        DrawWorldParticles(cache, scrW, scrH);
+    }
 
     // ── ESP ──────────────────────────────────────────────────────────────────
     if (g_cfg.enabled && cache.valid) {
@@ -449,6 +634,13 @@ static void RenderFrameContent(int scrW, int scrH) {
 
     if (g_cfg.itemEsp && groundCache.valid) {
         DrawItemESP(groundCache, &cache, scrW, scrH);
+    }
+
+    // ── Map-Kollision sicherstellen (Boeden/Waende: Throw + Util + Wallbang) ─
+    if (cache.valid && cache.mapName[0] &&
+        (g_cfg.throwPreview || g_cfg.utilRadiusEnable ||
+         (g_cfg.triggerbotEnable && g_cfg.triggerbotWallbang))) {
+        MapCollision::EnsureLoaded(cache.mapName);
     }
 
     // ── Util Radius: Smoke-/Feuer-Sperrflächen ─────────────────────────────
@@ -503,15 +695,19 @@ static void RenderFrameContent(int scrW, int scrH) {
     // ── Recoil-Kompensation + Waffen-Indikator ───────────────────────────────
     RunRecoilControl(cache, scrH);
 
+    // ── Anti Recoil (echte, waffen-spezifische Spray-Muster) ─────────────────
+    RunAntiRecoil(cache, scrH);
+
     // ── Click-through-Toggle (Menü offen = Maus eingefangen) ─────────────────
     static bool prevMenu = false;
     if (g_menuOpen != prevMenu) {
         prevMenu = g_menuOpen;
 #ifdef _WIN32
-        LONG ex = WS_EX_TOPMOST;
-        if (!g_cfg.overlayDcomp) ex |= WS_EX_LAYERED;
+        LONG ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        if (!g_renderDcomp) ex |= WS_EX_LAYERED;
         if (!g_menuOpen) ex |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
         SetWindowLong(g_overWnd, GWL_EXSTYLE, ex);
+        DisableDwmChrome(g_overWnd);
         if (g_menuOpen) {
             SetForegroundWindow(g_overWnd);
             SetCapture(g_overWnd);
@@ -564,12 +760,16 @@ void DirectRenderFrame() {
     if (!g_d3dCtx || !g_rtv || !g_swapChain) return;
 
     // Tabbed out: keine Frames verbrennen (Game-FPS-Schutz). Messages laufen
-    // in App.cpp weiter; Schliessen wird trotzdem erkannt.
+    // in App.cpp weiter; Schliessen wird trotzdem erkannt. Erst nach mehreren
+    // Frames ohne Fokus schlafen — Fokus-Flackern (Alt-Tab, UAC) soll keinen
+    // sichtbaren 30ms-Freeze im Overlay erzeugen.
     HWND fg = GetForegroundWindow();
     g_appFocused.store(fg == g_gameWnd || fg == g_overWnd, std::memory_order_relaxed);
     if (fg != g_gameWnd && fg != g_overWnd) {
+        static int s_unfocusedFrames = 0;
+        if (++s_unfocusedFrames < 8) { Sleep(1); return; }
         if (g_gameWnd && !IsWindow(g_gameWnd)) PostQuitMessage(0);
-        Sleep(30);
+        Sleep(16);
         return;
     }
 
@@ -577,6 +777,11 @@ void DirectRenderFrame() {
     GetClientRect(g_overWnd, &rc);
     int scrW = rc.right  - rc.left;
     int scrH = rc.bottom - rc.top;
+
+    // Immer aktive Kostenmessung (2 QPC-Reads/Frame) — ohne Zahl ist jede
+    // Lag-Diskussion Raten. Ausgabe 1x/10 s ins Log.
+    LARGE_INTEGER tStart{};
+    QueryPerformanceCounter(&tStart);
 
     LARGE_INTEGER t0{};
     if (g_cfg.showProfiler) QueryPerformanceCounter(&t0);
@@ -594,8 +799,13 @@ void DirectRenderFrame() {
     g_d3dCtx->OMSetRenderTargets(1, &g_rtv, nullptr);
 
     // DComp: Alpha 0 (echte Transparenz). Layered: Alpha 1 + Schwarz-Key.
-    float clearColor[4] = { 0.f, 0.f, 0.f, g_cfg.overlayDcomp ? 0.f : 1.f };
+    // g_renderDcomp (nicht g_cfg) — der Pfad steht seit dem Swapchain-Bau.
+    float clearColor[4] = { 0.f, 0.f, 0.f, g_renderDcomp ? 0.f : 1.f };
     g_d3dCtx->ClearRenderTargetView(g_rtv, clearColor);
+
+    // Waitable-Latency: blockt, bevor gerendert wird, bis ein Buffer frei ist.
+    // Ohne das haelt DXGI bei BufferCount=2 eine Frame unsichtbar zurueck.
+    if (g_frameWait) WaitForSingleObjectEx(g_frameWait, 1000, TRUE);
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -621,16 +831,21 @@ void DirectRenderFrame() {
     LARGE_INTEGER tDrawEnd{};
     if (g_cfg.showProfiler) QueryPerformanceCounter(&tDrawEnd);
 
+    LARGE_INTEGER tWork{};
+    QueryPerformanceCounter(&tWork); // Ende der Frame-Arbeit, vor Present/Limit
+
     // mutually exclusive Modi: VSync ODER Software-Limit ODER Unlimited.
     // (VSync + Spin gleichzeitig = Jitter ohne Nutzen.)
+    // Bewusst KEIN "identische Frames ueberspringen": unregelmaessige
+    // Present-Kadenz laesst DWM die Komposition des Spiels unguenstig legen
+    // (spuerbar als Input-/Overlay-Delay) — gleichmaessig ist billiger.
+    const int cap = EffectiveFpsCap(); // 0 = Auto (Refresh), <0 = frei
     if (g_cfg.overlayVsync) {
         g_swapChain->Present(1, 0); // VSync taktet allein
-    } else if (g_cfg.targetFps > 0) {
-        g_swapChain->Present(0, 0);
-        LimitFps(g_cfg.targetFps);
     } else {
-        g_swapChain->Present(0, 0); // Unlimited — aber Kern abgeben (kein Busy-Spin)
-        Sleep(0);
+        g_swapChain->Present(0, 0);
+        if (cap > 0) LimitFps(cap);
+        else         Sleep(1);
     }
 
     if (g_cfg.showProfiler) {
@@ -656,6 +871,36 @@ void DirectRenderFrame() {
         // Aus = State zurücksetzen (sauberer Neustart beim Einschalten)
         s_profCount = 0; s_profIdx = 0;
         s_profPrevEnd.QuadPart = 0;
+    }
+
+    // ── Immer aktive Kostenmessung ──────────────────────────────────────────
+    // 1x/10 s eine Zeile: Overlay-FPS, reine Frame-Arbeit (ESP/Aim/Menü) und
+    // Present+Limit. Damit ist "laggy" beim naechsten Mal messbar statt Gefuehl.
+    {
+        static LARGE_INTEGER s_freq{};
+        if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
+        static long long s_accWorkUs = 0, s_accFullUs = 0;
+        static int       s_frames    = 0;
+        static DWORD     s_winStart  = GetTickCount();
+
+        LARGE_INTEGER tEnd{};
+        QueryPerformanceCounter(&tEnd);
+        const double tickUs = 1000000.0 / (double)s_freq.QuadPart;
+        s_accWorkUs += (long long)((tWork.QuadPart  - tStart.QuadPart) * tickUs);
+        s_accFullUs += (long long)((tEnd.QuadPart   - tStart.QuadPart) * tickUs);
+        ++s_frames;
+
+        const DWORD nowMs = GetTickCount();
+        const DWORD span  = nowMs - s_winStart;
+        if (span >= 10000) {
+            const double f = (double)s_frames;
+            printf("[perf] overlay %.1f fps | arbeit %.2f ms | frame+limit %.2f ms | dcomp=%d vsync=%d cap=%d\n",
+                   f * 1000.0 / (double)span,
+                   (double)s_accWorkUs / 1000.0 / f,
+                   (double)s_accFullUs / 1000.0 / f,
+                   g_renderDcomp ? 1 : 0, g_cfg.overlayVsync ? 1 : 0, cap);
+            s_accWorkUs = 0; s_accFullUs = 0; s_frames = 0; s_winStart = nowMs;
+        }
     }
 }
 
@@ -1009,10 +1254,10 @@ void DirectRenderFrame() {
     glfwPollEvents();
     if (g_cfg.overlayVsync) {
         // VSync taktet allein
-    } else if (g_cfg.targetFps > 0) {
-        LimitFps(g_cfg.targetFps);
     } else {
-        Sleep(0);
+        const int cap = EffectiveFpsCap(); // 0 = Auto (Refresh), <0 = frei
+        if (cap > 0) LimitFps(cap);
+        else         Sleep(1);
     }
 
     if (g_cfg.showProfiler) {

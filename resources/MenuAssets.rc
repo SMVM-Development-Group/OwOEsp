@@ -1,0 +1,7 @@
+// RCDATA-Assets fuer ui/MenuAssets.cpp - Logo/Avatar direkt in der EXE
+// (kein assets\-Ordner neben der EXE noetig; Datei bleibt als Fallback).
+// Quelle: assets\logo.png + assets\avatar.png.
+#include <windows.h>
+
+"LOGO.PNG" RCDATA "..\\assets\\logo.png"
+"AVATAR.PNG" RCDATA "..\\assets\\avatar.png"

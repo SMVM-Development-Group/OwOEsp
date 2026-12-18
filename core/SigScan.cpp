@@ -191,6 +191,123 @@ static bool ReadImageTolerant(std::vector<uint8_t>& img, uintptr_t modSize) {
 
 // true sobald dwViewMatrix per Signatur fixiert wurde (Hunter überflüssig).
 static bool s_vmLocked = false;
+// Usercmd-Array-RVA (Seed-Trigger): 4C 8B 35 disp32 4C 63 F8.
+// Zeigt auf ein Pointer-Array; [0] = aktueller CUserCmd-Puffer.
+static uintptr_t s_usercmdArrayRva = 0;
+
+// Scannt das Usercmd-Array-Pattern. Wird von SigScanOffsets mit dem schon
+// gelesenen Image aufgerufen (kein zweiter 41-MB-Read).
+static void ScanUsercmdArray(const std::vector<uint8_t>& img, uintptr_t modSize,
+                             uintptr_t textOff, uintptr_t textSize) {
+    static const uint8_t pat[] = { 0x4C,0x8B,0x35,0,0,0,0, 0x4C,0x63,0xF8 };
+    static const char mask[] = "xxx????xxx";
+    if (sizeof(mask) - 1 != sizeof(pat)) return;
+    const uintptr_t scanOff = textOff;
+    const uintptr_t scanEnd = textOff + textSize;
+    int rawHits = 0;
+    for (uintptr_t off = scanOff; off + sizeof(pat) <= scanEnd; ++off) {
+        bool ok = true;
+        for (size_t i = 0; i < sizeof(pat); ++i) {
+            if (mask[i] == 'x' && img[off + i] != pat[i]) { ok = false; break; }
+        }
+        if (!ok) continue;
+        rawHits++;
+        int32_t disp = 0;
+        memcpy(&disp, img.data() + off + 3, 4);
+        const int64_t target = (int64_t)off + 7 + (int64_t)disp;
+        if (target <= 0 || (uintptr_t)target >= modSize) continue;
+        // Global liegt in .data/.bss, nie mitten in .text.
+        if ((uintptr_t)target >= textOff && (uintptr_t)target < textOff + textSize) continue;
+        s_usercmdArrayRva = (uintptr_t)target;
+        break;
+    }
+    printf("[sigscan] usercmd-array       = %s0x%llX (rawHits=%d)\n",
+           s_usercmdArrayRva ? "" : "MISS ",
+           (unsigned long long)s_usercmdArrayRva, rawHits);
+}
+
+uintptr_t SigScanUsercmdArrayRva() { return s_usercmdArrayRva; }
+// Nach einem CS2-Update gesetzt: alle s_hit-Marker (funktionslokal) löschen.
+static std::atomic<bool> s_resetRequested{false};
+
+// Löst die Bhop-Buttons direkt über die KeyButton-Liste auf (a2x buttons.rs:
+// 488b15${'} 4885d2 74? 488b02 4885c0). KeyButton-Layout (a2x source2):
+// name* @0x08, state @0x30, next* @0x88. Damit sind jump/attack NAMENTLICH
+// gegen den laufenden Build verifiziert — auch wenn buttons.hpp stale ist.
+static bool ScanButtons(const std::vector<uint8_t>& img, uintptr_t modSize) {
+    static const uint8_t pat[] = {
+        0x48,0x8B,0x15,0,0,0,0, 0x48,0x85,0xD2, 0x74,0,
+        0x48,0x8B,0x02, 0x48,0x85,0xC0
+    };
+    static const char mask[] = "xxx????xxxx?xxxxxx"; // 18 Zeichen
+    if (sizeof(mask) - 1 != sizeof(pat)) return false;
+
+    uintptr_t listRva = 0;
+    for (uintptr_t off = 0; off + sizeof(pat) <= modSize; ++off) {
+        bool ok = true;
+        for (size_t i = 0; i < sizeof(pat); ++i) {
+            if (mask[i] == 'x' && img[off + i] != pat[i]) { ok = false; break; }
+        }
+        if (!ok) continue;
+        int32_t disp = 0;
+        memcpy(&disp, img.data() + off + 3, 4);
+        const int64_t target = (int64_t)off + 7 + (int64_t)disp;
+        if (target <= 0 || (uintptr_t)target >= modSize) continue;
+        listRva = (uintptr_t)target;
+        break;
+    }
+    if (!listRva) {
+        printf("[sigscan] Buttons: Listen-Pattern MISS\n");
+        return false;
+    }
+
+    uintptr_t head = g_mem.Read<uintptr_t>(g_client + listRva);
+    if (head < 0x10000ull) {
+        printf("[sigscan] Buttons: Listenkopf leer (rva=0x%llX)\n",
+               (unsigned long long)listRva);
+        return false;
+    }
+
+    bool foundJump = false, foundAttack = false;
+    uintptr_t prev = 0;
+    for (int i = 0; i < 512 && head >= 0x10000ull; ++i) {
+        const uintptr_t namePtr = g_mem.Read<uintptr_t>(head + 0x08);
+        char name[32]{};
+        if (namePtr >= 0x10000ull && g_mem.ReadBuffer(namePtr, name, sizeof(name) - 1)) {
+            name[sizeof(name) - 1] = 0;
+            bool printable = true;
+            for (const char* c = name; *c; ++c) {
+                const unsigned char u = (unsigned char)*c;
+                if (u < 0x20 || u > 0x7E) { printable = false; break; }
+            }
+            if (printable && name[0]) {
+                // Exakt wie a2x: state_addr = KeyButton-Adresse + 0x30,
+                // als RVA relativ zu client.dll. Die Liste liegt aktuell im
+                // Modul (.data); theoretisch kann sie auf dem Heap liegen —
+                // dann nur transient locken (Heap-Adresse wechselt pro Start
+                // und darf NICHT in den Cache). Die unsigned-Differenz ist
+                // auch unterhalb der Modulbasis stabil (mod 2^64).
+                const uintptr_t stateRva = head - g_client + 0x30;
+                const bool stable = stateRva < modSize;
+                if (!strcmp(name, "jump")) {
+                    offsetsupdater::LockValue("jump", stateRva, stable);
+                    foundJump = true;
+                } else if (!strcmp(name, "attack")) {
+                    offsetsupdater::LockValue("attack", stateRva, stable);
+                    foundAttack = true;
+                }
+            }
+        }
+        if (foundJump && foundAttack) break;
+        const uintptr_t next = g_mem.Read<uintptr_t>(head + 0x88);
+        if (next == head || next == prev) break;
+        prev = head;
+        head = next;
+    }
+    printf("[sigscan] Buttons: jump=%s attack=%s\n",
+           foundJump ? "OK" : "MISS", foundAttack ? "OK" : "MISS");
+    return foundJump;
+}
 
 void SigScanOffsets() {
     if (!g_mem.IsValid() || !g_client) {
@@ -243,6 +360,8 @@ void SigScanOffsets() {
     };
     const int kSigCount = (int)(sizeof(kSigs) / sizeof(kSigs[0]));
     static bool s_hit[kSigCount]{};
+    if (s_resetRequested.exchange(false))
+        memset(s_hit, 0, sizeof(s_hit));
 
     int ok = 0, already = 0;
     for (int si = 0; si < kSigCount; si++) {
@@ -379,8 +498,32 @@ void SigScanOffsets() {
         }
     }
 vm_done:
+    // ViewAngles = CSGOInput + 0x688 (Abstand seit Monaten stabil). Wenn
+    // SigScan CSGOInput live gefunden hat, ViewAngles daraus ableiten und
+    // locken — sonst bleibt der a2x-Wert stale und Arrow/Bhop/Trigger sterben.
+    if (offsets::dwCSGOInput) {
+        const uintptr_t va = offsets::dwCSGOInput + 0x688;
+        if (va != offsets::dwViewAngles) {
+            offsetsupdater::LockValue("dwViewAngles", va);
+            printf("[sigscan] dwViewAngles           = 0x%llX (CSGOInput+0x688)\n",
+                   (unsigned long long)va);
+        }
+    }
+    // Buttons (jump/attack) namentlich aus der KeyButton-Liste auflösen —
+    // unabhängig von buttons.hpp und damit update-sicher für Bhop.
+    ScanButtons(img, modSize);
+    // Seed-Trigger: Usercmd-Array einmal pro Image-Scan aufloesen.
+    if (!s_usercmdArrayRva)
+        ScanUsercmdArray(img, modSize, textOff, textSize);
+
     printf("[sigscan] %d/%d per Signatur (%d schon fixiert, Rest: Updater/Cache)\n",
            ok, kSigCount, already);
+}
+
+void SigScanReset() {
+    s_resetRequested.store(true);
+    s_vmLocked = false;
+    s_usercmdArrayRva = 0;
 }
 
 // Später Nachscan NUR der Fehlstellen: Beim Start im Hauptmenü ist die

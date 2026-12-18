@@ -3,6 +3,11 @@
 // ─────────────────────────────────────────────────────────────────────────────
 #include "pch.h"
 #include "../core/OffsetsUpdater.h"
+#include "Globals.h"
+#ifndef OWO_PREVIEW
+#include "SigScan.h" // Preview linkt SigScan.cpp/Reader.cpp nicht -> kein Watcher
+#endif
+#include <mutex>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -77,11 +82,20 @@ static std::map<std::string, uintptr_t>& Values() {
 }
 
 // Stale-Cache-Schutz: Der Cache wird nur benutzt, wenn er mindestens so neu
-// ist wie die gebundelten Fallbacks (Dump-Datum unten). Ein alter Cache hatte
-// sonst Vorrang vor frischen Offsets — Real-Bug: Cache vom 09.10. lieferte
-// jump=0x22324E0 + stale dwLocalPlayerController -> Bhop schrieb ins Nichts.
-static constexpr const char* kBundleDate = "2026-10-15"; // a2x-Dump der Fallbacks
+// ist wie die gebundelten Fallbacks (Dump-Datum unten). Zusätzlich speichert
+// der Cache einen Fingerprint der client.dll (PE-TimeDateStamp + Modulgröße);
+// passt er nicht zum laufenden Build, wird er verworfen und Schreibzugriffe
+// bleiben gesperrt, bis ein frischer Dump/Signatur-Scan vorliegt.
+// Das verhindert den "No Steam Logon"-Crash durch stale jump/Glow-Offsets.
+static constexpr const char* kBundleDate = "2026-11-09"; // a2x-Dump (Build nach Update 08.11.2026)
+// client.dll-Fingerprint, für den die Fallbacks in features/Offsets.h gelten
+// (CS2-Update 08.11.2026 15:13, PE-TimeDateStamp + Image-Größe).
+static constexpr uint32_t  kBundleStamp = 0x6AEBC4DA;
+static constexpr uintptr_t kBundleSize  = 0x2569098;
 static std::string g_dumpDate = "?";
+
+// Schützt Values() + Registry() (SigScan/Worker/Watcher laufen parallel).
+static std::recursive_mutex g_mx;
 
 static std::vector<RegistryEntry>& Registry() {
     static std::vector<RegistryEntry> v;
@@ -93,6 +107,18 @@ bool  g_cacheLoaded = false;
 std::atomic<int>   g_status(0);
 std::atomic<int>   g_applied(0);
 std::atomic<bool>  g_running(false);
+
+// Build, für den der Inhalt von Values() nachweislich gilt.
+static uint32_t  g_cacheStamp = 0;
+static uintptr_t g_cacheSize  = 0;
+// Zuletzt gelesener Live-Fingerprint.
+static uint32_t  g_liveStamp = 0;
+static uintptr_t g_liveSize  = 0;
+// Build, für den die gebundenen Offsets verifiziert sind.
+static uint32_t  g_okStamp = 0;
+static uintptr_t g_okSize  = 0;
+// Nur true, wenn Bhop/Chams gefahrlos schreiben dürfen.
+static std::atomic<bool> g_writesAllowed(false);
 
 std::string CachePath() {
 #ifdef _WIN32
@@ -154,9 +180,60 @@ bool ParseNameValue(const char* line, std::string& name, uintptr_t& value) {
     return true;
 }
 
+// Liest PE-TimeDateStamp + Image-Größe des geladenen client.dll. Ändert sich
+// mit jedem CS2-Update -> Cache-/Write-Gate ohne dw-Offsets (zyklusfrei).
+static bool ReadClientFingerprint(uint32_t& stamp, uintptr_t& size) {
+    stamp = 0; size = 0;
+    if (!g_mem.IsValid() || !g_client) return false;
+    size = g_mem.GetModuleSize(OWO_CLIENT_MODULE);
+    if (!size) return false;
+    const uint16_t mz = g_mem.Read<uint16_t>(g_client);
+    if (mz == 0x5A4D) { // "MZ" = PE (Windows/Proton)
+        const uint32_t lfanew = g_mem.Read<uint32_t>(g_client + 0x3C);
+        if (lfanew && lfanew < 0x1000) {
+            const uint32_t pe = g_mem.Read<uint32_t>(g_client + lfanew);
+            if (pe == 0x00004550) { // "PE\0\0"
+                stamp = g_mem.Read<uint32_t>(g_client + lfanew + 8);
+                return stamp != 0;
+            }
+        }
+        return false;
+    }
+    // ELF (native Linux): Modulgröße als stabiler Build-Fingerprint.
+    stamp = (uint32_t)(size ^ (size >> 32));
+    return stamp != 0;
+}
+
+// engine2-Build-Nummer (Diagnose; Plausibilitätsfenster).
+static uint32_t ReadGameBuild() {
+    if (!g_mem.IsValid()) return 0;
+#ifdef _WIN32
+    const uintptr_t eng = g_mem.GetModuleBase("engine2.dll");
+#else
+    uintptr_t eng = g_mem.GetModuleBase("engine2.so");
+    if (!eng) eng = g_mem.GetModuleBase("engine2.dll");
+#endif
+    if (!eng) return 0;
+    const uintptr_t off = Value("dwBuildNumber", 0x6BA028);
+    if (!off) return 0;
+    const uint32_t b = g_mem.Read<uint32_t>(eng + off);
+    if (b < 1000 || b > 100000000u) return 0;
+    return b;
+}
+
+#ifndef OWO_PREVIEW
+static int64_t NowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+#endif
+
 bool LoadCache() {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
     if (g_cacheLoaded) return true;
     g_cacheLoaded = true;
+    g_cacheStamp = 0;
+    g_cacheSize  = 0;
     FILE* f = nullptr;
     if (fopen_s(&f, CachePath().c_str(), "r") != 0 || !f) return false;
     // Kopfzeile mit Cache-Datum prüfen: Cache nur übernehmen, wenn er
@@ -182,6 +259,16 @@ bool LoadCache() {
     }
     char line[256];
     while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "__cacheStamp=", 13) == 0) {
+            g_cacheStamp = (uint32_t)strtoul(line + 13, nullptr, 16);
+            continue;
+        }
+        if (strncmp(line, "__cacheSize=", 12) == 0) {
+            g_cacheSize = (uintptr_t)strtoull(line + 12, nullptr, 16);
+            continue;
+        }
+        if (strncmp(line, "__gameBuild=", 12) == 0)
+            continue;
         std::string name;
         uintptr_t value;
         if (ParseNameValue(line, name, value))
@@ -199,11 +286,22 @@ bool LoadCache() {
 }
 
 bool SaveCache() {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
     FILE* f = nullptr;
     if (fopen_s(&f, CachePath().c_str(), "w") != 0 || !f) return false;
     // Datum = Quelle dieses Caches (Download-Stand oder gebundene Fallbacks).
     fprintf(f, "__cacheDate=%s\n",
             (g_dumpDate != "?" && g_dumpDate.size() >= 10) ? g_dumpDate.c_str() : kBundleDate);
+    // Fingerprint NUR schreiben, wenn die Werte für diesen Build verifiziert
+    // sind — sonst würde ein stale Dump beim nächsten Start als "passend"
+    // gelten und Writes freigeben (Crash-Gefahr).
+    if (g_cacheStamp) {
+        fprintf(f, "__cacheStamp=0x%X\n", g_cacheStamp);
+        fprintf(f, "__cacheSize=0x%llX\n", (unsigned long long)g_cacheSize);
+    }
+    const uint32_t build = ReadGameBuild();
+    if (build)
+        fprintf(f, "__gameBuild=0x%X\n", build);
     for (auto& kv : Values())
         fprintf(f, "%s=0x%llX\n", kv.first.c_str(), (unsigned long long)kv.second);
     fclose(f);
@@ -311,6 +409,7 @@ bool DownloadFrom(const char* host, const char* path, std::vector<char>& out) {
 }
 
 void ParseDump(const std::vector<char>& data) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
     // Fix fuer Duplikate in client_dll.hpp (z.B. m_fFlags 0x3F4 vs 0x63):
     // Nur das erste Vorkommen pro Datei zulassen — danach Duplikate ignorieren.
     // Gleichzeitig: bereits im Cache vorhandene Werte duerfen bei echter
@@ -408,6 +507,7 @@ bool DownloadLogical(int logicalIdx, std::vector<char>& out) {
 }
 
 void ApplyLiveValuesInternal() {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
     for (auto& e : Registry()) {
         if (!e.ptr || e.locked) continue; // Sig-Scan-Ergebnisse bleiben
         auto it = Values().find(e.name);
@@ -436,6 +536,7 @@ static const ClassOverride kClassOverrides[] = {
 };
 
 void ApplyClassOverrides(const std::string& text) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
     for (auto& o : kClassOverrides) {
         std::string ns = std::string("namespace ") + o.cls + " {";
         size_t nsPos = text.find(ns);
@@ -476,10 +577,19 @@ void Worker() {
             g_running.store(false);
             return;
         }
+        // Stale-Guard: a2x haengt nach Game-Updates mitunter Tage hinterher —
+        // Datei-Datum aelter als der gebundelte Stand => Datei ueberspringen,
+        // Fallback-/Cache-Werte bleiben aktiv (kein Downgrade auf alte Dumps).
+        std::string fd = DumpDateOf(data);
+        if (!fd.empty() && fd < kBundleDate) {
+            printf("[offsets] Datei %d: Dump %s aelter als gebundelt (%s) — uebersprungen\n",
+                   i, fd.c_str(), kBundleDate);
+            continue;
+        }
         // Dump-Datum merken (Diagnose bei CS2-Updates)
-        if (i == 0) {
-            std::string d = DumpDateOf(data);
-            if (!d.empty()) g_dumpDate = d;
+        if (i == 0 && !fd.empty()) {
+            std::lock_guard<std::recursive_mutex> lk(g_mx);
+            g_dumpDate = fd;
         }
         ParseDump(data);
         // Klassen-Overrides nur für client_dll (Schemas)
@@ -494,19 +604,141 @@ void Worker() {
         g_running.store(false);
         return;
     }
+    // Fingerprint des laufenden client.dll auffrischen (nur Diagnose/Save —
+    // g_cacheStamp wird ausschließlich nach erfolgreicher Verifikation gesetzt).
+    ReadClientFingerprint(g_liveStamp, g_liveSize);
     SaveCache();
     ApplyLiveValuesInternal();
     g_applied.store((int)Values().size());
-    printf("[offsets] OK — Dump-Stand %s, %d Werte aktiv\n",
-           g_dumpDate.c_str(), (int)Values().size());
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        printf("[offsets] OK — Dump-Stand %s, %d Werte aktiv (client.dll 0x%X)\n",
+               g_dumpDate.c_str(), (int)Values().size(), (unsigned)g_liveStamp);
+    }
     g_status.store(2);
     g_running.store(false);
 }
+
+// ── Build-Watcher: erkennt CS2-Updates zur Laufzeit ─────────────────────────
+// Vergleichsanker: die kritischen dw-Offsets + die Bhop-Buttons. Bewegen sie
+// sich nach einem Build-Wechsel, wurden sie durch Dump/SigScan/Button-Namen
+// nachweislich neu aufgelöst. Bleiben sie identisch, ist der Dump stale ->
+// Writes bleiben gesperrt (Crash-Schutz).
+struct Anchors {
+    uintptr_t ent = 0, lpc = 0, input = 0, vm = 0, c4 = 0, jump = 0, attack = 0;
+};
+
+static uintptr_t BoundValue(const char* name) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    for (auto& e : Registry())
+        if (e.ptr && e.name == name) return *e.ptr;
+    return 0;
+}
+
+static Anchors CaptureAnchors() {
+    Anchors a;
+    a.ent    = BoundValue("dwEntityList");
+    a.lpc    = BoundValue("dwLocalPlayerController");
+    a.input  = BoundValue("dwCSGOInput");
+    a.vm     = BoundValue("dwViewMatrix");
+    a.c4     = BoundValue("dwPlantedC4");
+    a.jump   = BoundValue("jump");
+    a.attack = BoundValue("attack");
+    return a;
+}
+
+static bool AnchorsMoved(const Anchors& a, const Anchors& b) {
+    return a.ent != b.ent || a.lpc != b.lpc || a.input != b.input ||
+           a.vm != b.vm || a.c4 != b.c4 || a.jump != b.jump ||
+           a.attack != b.attack;
+}
+
+static Anchors g_baseAnchors;   // Stand VOR dem Update (Vergleichsbasis)
+static bool    g_baseValid = false;
+
+#ifndef OWO_PREVIEW
+static void BuildWatcherThread() {
+    for (;;) {
+        Sleep(5000);
+        if (g_stopThread.load(std::memory_order_relaxed)) return;
+        if (!g_mem.IsValid() || !g_client) continue;
+
+        uint32_t stamp = 0;
+        uintptr_t size = 0;
+        if (!ReadClientFingerprint(stamp, size)) continue;
+
+        const bool changed = (stamp != g_okStamp) || (g_okSize && size != g_okSize);
+        if (!changed) continue;
+
+        if (!g_baseValid) {
+            g_baseAnchors = CaptureAnchors();
+            g_baseValid = true;
+            printf("[offsets] Build-Wechsel erkannt: client.dll 0x%X/0x%llX (verifiziert 0x%X) — prüfe Offsets ...\n",
+                   (unsigned)stamp, (unsigned long long)size, (unsigned)g_okStamp);
+        }
+        g_writesAllowed.store(false);
+
+        // Nicht öfter als alle 120 s versuchen (a2x braucht nach Updates Zeit).
+        static uint32_t s_lastStamp = 0;
+        static int64_t  s_lastTryMs = 0;
+        const int64_t now = NowMs();
+        if (stamp == s_lastStamp && s_lastTryMs && now - s_lastTryMs < 120000)
+            continue;
+        s_lastStamp  = stamp;
+        s_lastTryMs  = now;
+
+        // 1) Direkt im Image scannen (dw-Werte + KeyButton-Namen jump/attack).
+        // WICHTIG: Marker + Locks zurücksetzen — sonst würden die Treffer des
+        // ALTEN Builds als "schon fixiert" gelten und der Scan übersprungen.
+        offsetsupdater::UnlockAll();
+        SigScanReset();
+        SigScanOffsets();
+
+        // 2) Dump herunterladen/anwenden, falls kein anderer Worker läuft.
+        if (!g_running.exchange(true)) {
+            Worker();
+            if (g_status.load() == 2)
+                SigScanOffsets(); // Scan-Ergebnisse haben Vorrang vor Dump-Werten
+        }
+
+        const Anchors cur = CaptureAnchors();
+        const bool jumpMoved = cur.jump && cur.jump != g_baseAnchors.jump;
+        const bool jumpOk    = IsLockedValue("jump") || jumpMoved;
+        const bool moved     = AnchorsMoved(g_baseAnchors, cur);
+        // Writes brauchen belastbare Entity-Liste + Input (Chams/Bhop schreiben
+        // über diese Pfade). Per Signatur direkt aus dem NEUEN Image gelöst =
+        // unabhängig davon, ob sich die Adresse verschoben hat.
+        const bool sigOk = IsLockedValue("dwEntityList") &&
+                           IsLockedValue("dwLocalPlayerController") &&
+                           IsLockedValue("dwCSGOInput");
+
+        if (jumpOk && (sigOk || moved)) {
+            g_okStamp    = stamp;
+            g_okSize     = size;
+            g_cacheStamp = stamp;
+            g_cacheSize  = size;
+            SaveCache();
+            g_writesAllowed.store(true);
+            g_baseValid = false;
+            printf("[offsets] Offsets für client.dll 0x%X verifiziert — Bhop/Chams-Writes frei "
+                   "(jump=0x%llX ent=0x%llX input=0x%llX sig=%d moved=%d)\n",
+                   (unsigned)stamp, (unsigned long long)cur.jump,
+                   (unsigned long long)cur.ent, (unsigned long long)cur.input,
+                   sigOk ? 1 : 0, moved ? 1 : 0);
+        } else {
+            printf("[offsets] Update noch nicht abgedeckt (jump %s, sig %d, moved %d) — Writes "
+                   "bleiben gesperrt; neuer Versuch in 120 s\n",
+                   jumpOk ? "ok" : "STALE", sigOk ? 1 : 0, moved ? 1 : 0);
+        }
+    }
+}
+#endif // !OWO_PREVIEW
 
 } // namespace
 
 // ── Public API ───────────────────────────────────────────────────────────────
 uintptr_t Value(const char* name, uintptr_t fallback) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
     LoadCache();
     auto it = Values().find(name);
     return it != Values().end() ? it->second : fallback;
@@ -514,6 +746,7 @@ uintptr_t Value(const char* name, uintptr_t fallback) {
 
 void Register(const char* name, uintptr_t fallback, uintptr_t* out) {
     if (!name || !out) return;
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
     LoadCache();
     // Duplikate vermeiden (kann bei Header-Reinkludierung passieren)
     for (auto& e : Registry()) {
@@ -539,13 +772,20 @@ void ApplyLiveValues() {
 }
 
 const char* DumpDate() {
-    return g_dumpDate.c_str();
+    // Snapshot pro Thread: Worker kann g_dumpDate parallel setzen.
+    static thread_local std::string s;
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    s = g_dumpDate;
+    return s.c_str();
 }
 
-// Fixiert einen Offset-Wert (Signatur-Scan): wird gesetzt und vom Updater
-// danach nicht mehr überschrieben. Kein Cache-Eintrag (jeder Start scannt neu).
-void LockValue(const char* name, uintptr_t value) {
+// Fixiert einen Offset-Wert (Signatur-Scan / KeyButton-Name): wird gesetzt,
+// in den Cache übernommen und vom Updater nicht mehr überschrieben.
+void LockValue(const char* name, uintptr_t value, bool persist) {
     if (!name) return;
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (persist)
+        Values()[name] = value; // für SaveCache (Build-Fingerprint passt dazu)
     for (auto& e : Registry()) {
         if (e.name == name && e.ptr) {
             *e.ptr = value;
@@ -555,16 +795,98 @@ void LockValue(const char* name, uintptr_t value) {
     }
 }
 
+void UnlockAll() {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    for (auto& e : Registry())
+        e.locked = false;
+}
+
+bool IsLockedValue(const char* name) {
+    if (!name) return false;
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    for (auto& e : Registry())
+        if (e.name == name && e.ptr) return e.locked;
+    return false;
+}
+
+bool WritesAllowed() {
+    return g_writesAllowed.load(std::memory_order_relaxed);
+}
+
+void RequestRefresh(const char* reason) {
+    if (g_running.exchange(true))
+        return;
+    if (reason && *reason)
+        printf("[offsets] Refresh angefordert: %s\n", reason);
+    std::thread([] {
+        Worker();
+        // Build-Watcher entscheidet anschließend über das Write-Gate.
+    }).detach();
+}
+
 void StartAutoRefresh() {
     if (g_running.exchange(true))
         return;
     LoadCache();
-    // Bereits registrierte Ziele sofort mit Cache fuettern
+
+    uint32_t stamp = 0;
+    uintptr_t size = 0;
+    const bool haveLive = ReadClientFingerprint(stamp, size);
+    if (haveLive) { g_liveStamp = stamp; g_liveSize = size; }
+
+    bool trusted = false;
+    if (haveLive) {
+        const bool cacheMatch = g_cacheStamp && g_cacheStamp == stamp &&
+                                (!g_cacheSize || g_cacheSize == size);
+        const bool bundleMatch = (stamp == kBundleStamp) && (!size || size == kBundleSize);
+        if (g_cacheStamp && !cacheMatch) {
+            printf("[offsets] Cache gehört zu anderem CS2-Build (0x%X != 0x%X) — verworfen\n",
+                   (unsigned)g_cacheStamp, (unsigned)stamp);
+            Values().clear();
+            remove(CachePath().c_str());
+            g_cacheStamp = 0; g_cacheSize = 0;
+        } else if (!g_cacheStamp && !bundleMatch) {
+            printf("[offsets] Cache ohne Build-Fingerprint und Fallbacks passen nicht zu "
+                   "client.dll 0x%X — verworfen\n", (unsigned)stamp);
+            Values().clear();
+            remove(CachePath().c_str());
+        }
+        trusted = cacheMatch || bundleMatch;
+        if (trusted) {
+            g_okStamp    = stamp;
+            g_okSize     = size;
+            g_cacheStamp = stamp;
+            g_cacheSize  = size;
+        } else {
+            // Alt-Werte als Vergleichsbasis für den Build-Watcher sichern.
+            g_baseAnchors = CaptureAnchors();
+            g_baseValid = true;
+            g_okStamp = 0;
+            g_okSize = 0;
+        }
+    }
+
     ApplyLiveValuesInternal();
-    // UC-Fix: GitHub-Updater deaktiviert — a2x-dumper liefert weiterhin Stand 06.10,
-    // das Spiel wurde am 09.10. aktualisiert. Fallback-Werte aus Offsets.h bleiben
-    // aktiv, SigScan übernimmt das Locking der ViewMatrix.
-    // std::thread(Worker).detach();
+    g_writesAllowed.store(trusted);
+
+    if (haveLive)
+        printf("[offsets] Build-Gate: client.dll 0x%X/0x%llX — Schreibzugriffe %s\n",
+               (unsigned)stamp, (unsigned long long)size,
+               trusted ? "FREI" : "GESPERRT (warte auf frische Offsets)");
+    else
+        printf("[offsets] Build-Gate: client.dll noch nicht lesbar — Schreibzugriffe gesperrt\n");
+
+    // Bei vertrauenswürdigem Stand Fingerprint sofort in den Cache schreiben
+    // (offline-fähiger nächster Start).
+    if (haveLive && trusted)
+        SaveCache();
+
+    std::thread(Worker).detach();
+#ifndef OWO_PREVIEW
+    static std::atomic<bool> s_watcherStarted(false);
+    if (!s_watcherStarted.exchange(true))
+        std::thread(BuildWatcherThread).detach();
+#endif
 }
 
 bool RefreshNow() {

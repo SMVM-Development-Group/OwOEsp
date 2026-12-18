@@ -35,6 +35,9 @@ public:
     // Image-Größe des Moduls (für Signatur-Scans). 0 = nicht gefunden.
     uintptr_t GetModuleSize(const char* moduleName);
 
+    // Vollständiger Pfad der Ziel-EXE (z.B. für console.log-Suche neben cs2.exe).
+    bool GetProcessPath(char* out, size_t cap);
+
 #ifdef _WIN32
     template<typename T>
     T Read(uintptr_t addr) {

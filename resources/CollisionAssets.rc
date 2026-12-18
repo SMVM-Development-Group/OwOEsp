@@ -1,0 +1,13 @@
+// AUTO-GENERIERT von tools/gen_collision_assets.ps1 - nicht von Hand editieren.
+#include <windows.h>
+
+"COLL_DE_ANCIENT.BIN" RCDATA "..\\collision\\de_ancient.bin"
+"COLL_DE_ANUBIS.BIN" RCDATA "..\\collision\\de_anubis.bin"
+"COLL_DE_CACHE.BIN" RCDATA "..\\collision\\de_cache.bin"
+"COLL_DE_DUST2.BIN" RCDATA "..\\collision\\de_dust2.bin"
+"COLL_DE_INFERNO.BIN" RCDATA "..\\collision\\de_inferno.bin"
+"COLL_DE_MIRAGE.BIN" RCDATA "..\\collision\\de_mirage.bin"
+"COLL_DE_NUKE.BIN" RCDATA "..\\collision\\de_nuke.bin"
+"COLL_DE_OVERPASS.BIN" RCDATA "..\\collision\\de_overpass.bin"
+"COLL_DE_TRAIN.BIN" RCDATA "..\\collision\\de_train.bin"
+"COLL_DE_VERTIGO.BIN" RCDATA "..\\collision\\de_vertigo.bin"

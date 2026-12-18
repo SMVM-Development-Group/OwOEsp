@@ -7,9 +7,10 @@
 #include <cstring>
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ui/MenuWidgets.cpp — Glutenium-Widgets (Port von payload/src/ui/ClickGui.cpp)
-// Alle Animation-State steckt in ImGui's StateStorage (pro ID) — die Widgets
-// sind frame-unabhaengig und brauchen keine globalen Structs.
+// ui/MenuWidgets.cpp — Glutenium-Widgets, 1:1 auf GUI.css gezogen.
+// Rows sind flach (Label 12px links, Control rechts) und leben in einer Karte,
+// die der Aufrufer zeichnet. Toggle 30x17 r9, Track 3px, Handle 11px #F1D4D8.
+// Alle Animation-State steckt in ImGui's StateStorage (pro ID).
 // ─────────────────────────────────────────────────────────────────────────────
 
 namespace ui {
@@ -17,6 +18,20 @@ namespace ui {
 float g_menuScale = 1.0f;
 
 float Px(float designPx) { return designPx * g_menuScale; }
+
+// ── Labels mit "##id" ────────────────────────────────────────────────────────
+// Der Teil hinter "##" ist ImGui-ID und gehoert nicht auf den Schirm.
+const char* Visible(const char* label) {
+    static char buf[256];
+    if (!label) return "";
+    const char* hash = strstr(label, "##");
+    if (!hash) return label;
+    size_t n = (size_t)(hash - label);
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    memcpy(buf, label, n);
+    buf[n] = 0;
+    return buf;
+}
 
 // ── Animation helpers ────────────────────────────────────────────────────────
 float Approach(float current, float target, float rate, float dt) {
@@ -65,7 +80,7 @@ void SetAnim(ImGuiID id, const char* key, float v) {
 }
 
 // ── Fonts / Text ─────────────────────────────────────────────────────────────
-static float BodySize() { return 14.f * g_menuScale; }
+static float BodySize() { return 12.f * g_menuScale; }
 
 float MeasureText(const char* text, float size) {
     ImFont* f = g_fontBody ? g_fontBody : ImGui::GetFont();
@@ -97,10 +112,8 @@ void ElideText(char* dest, size_t destSize, const char* src, float maxWidth, flo
         size_t keep = len > 128 ? 128 : len;
         memcpy(buf, src, keep);
         buf[keep] = 0;
-        // "..." + tail anhaengen (strncat ist hier sicher: n begrenzt Restplatz)
         strncat(buf, "...", sizeof(buf) - strlen(buf) - 1);
         if (f->CalcTextSizeA(fs, FLT_MAX, 0.f, buf).x <= maxWidth) { snprintf(dest, destSize, "%s", buf); return; }
-        // ein Zeichen (UTF-8-sicher grob: bis 4 Bytes) zurueck
         size_t back = 1;
         while (back < 4 && len >= back && (src[len - back] & 0xC0) == 0x80) ++back;
         len -= back;
@@ -196,7 +209,7 @@ void Surface(ImDrawList* dl, const ImVec2& min, const ImVec2& max,
     dl->AddRectFilled(min, max, ColU32(tint), radius);
 }
 
-// ── Toggle ───────────────────────────────────────────────────────────────────
+// ── Toggle: 30x17 r9, Thumb 11 r6 (GUI.css "Enabled"/"Disabled") ────────────
 bool ToggleWidget(ImDrawList* dl, const char* id, const ImVec2& pos,
                   bool* value, float dt) {
     const ImGuiID iid = ImGui::GetID(id);
@@ -211,25 +224,24 @@ bool ToggleWidget(ImDrawList* dl, const char* id, const ImVec2& pos,
 
     const Palette& pal = Pal();
     const float e = EaseOutCubic(anim);
-    dl->AddRectFilled(pos, r.mx, ColU32(Mix(pal.track, pal.accent, e)), h * 0.5f);
+    dl->AddRectFilled(pos, r.mx, ColU32(Mix(pal.toggleOff, pal.accent, e)), h * 0.5f);
 
-    // Thumb mit outBack-Ueberschwinger
+    // Thumb bleibt im CSS-Kontrast: dunkles Rot auf Akzent, helles Grau auf
+    // ausgeschaltetem Track — der Zustand ist ohne Farbwissen lesbar.
     const float thumbD = Px(layout::ThumbD);
     const float pad = Px(layout::TogglePad);
     const float travel = w - thumbD - pad * 2.f;
-    const float cx = pos.x + pad + thumbD * 0.5f + travel * EaseOutBack(e);
+    const float cx = pos.x + pad + thumbD * 0.5f + travel * e;
     const float cy = pos.y + h * 0.5f;
     const ImVec2 tmin(cx - thumbD * 0.5f, cy - thumbD * 0.5f);
     const ImVec2 tmax(cx + thumbD * 0.5f, cy + thumbD * 0.5f);
-    // Weisser Thumb auf grauem Track (aus) bzw. Akzent-Track (an) —
-    // so ist AN/AUS auch am Toggle selbst ablesbar.
-    dl->AddRectFilled(tmin, tmax, ColU32(pal.textBright), thumbD * 0.5f);
+    dl->AddRectFilled(tmin, tmax, ColU32(Mix(pal.thumbOff, pal.thumbOn, e)), Px(6.f));
     return pressed;
 }
 
-// ── 50px Setting-Karte ───────────────────────────────────────────────────────
+// ── Flache Setting-Reihe (lebt in einer Karte, die der Aufrufer zeichnet) ────
 namespace {
-// Zeichnet Karte+Label, gibt Innen-Rechteck rechts fuer Controls zurueck.
+// Zeichnet Label + Hover-Tint, gibt die Zeilen-Mitte zurueck.
 void CardRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
              const char* label, float dt) {
     const float h = Px(layout::SettingH);
@@ -237,22 +249,25 @@ void CardRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
     const ImGuiID iid = ImGui::GetID(id);
 
     float hover = GetAnim(iid, "hov", 0.f);
-    hover = HoverTowards(hover, Held(r) || r.Contains(ImGui::GetIO().MousePos) ? 1.f : 0.f, dt);
+    hover = HoverTowards(hover, r.Contains(ImGui::GetIO().MousePos) ? 1.f : 0.f, dt);
     SetAnim(iid, "hov", hover);
 
     const Palette& pal = Pal();
-    Surface(dl, pos, r.mx, Px(layout::SettingRad), Mix(pal.setting, pal.settingHover, hover));
-    // Hover-Rand (borderStrong), sonst hauchfein
-    dl->AddRect(pos, r.mx,
-                ColU32(Mix(pal.border, pal.accentDim, hover)),
-                Px(layout::SettingRad), 0, Px(1.f));
+    if (hover > 0.005f) {
+        const ImVec4 tint(pal.cardHover.x, pal.cardHover.y, pal.cardHover.z,
+                          pal.cardHover.w * hover * 0.55f);
+        dl->AddRectFilled(pos, r.mx, ColU32(tint), Px(layout::SettingRad));
+    }
 
-    dl->AddText(g_fontBody, Px(14.f), ImVec2(pos.x + Px(14.f), pos.y + Px(8.f)),
-                ColU32(pal.text), label);
+    const float labelH = Px(15.f);
+    dl->AddText(g_fontBody, Px(12.f),
+                ImVec2(pos.x + Px(layout::RowPadX), pos.y + (h - labelH) * 0.5f),
+                ColU32(pal.text), Visible(label));
 }
 
 ImVec2 RowCtlPos(const ImVec2& pos, float width, float ctlW) {
-    return ImVec2(pos.x + width - Px(14.f) - ctlW, pos.y + Px(13.f));
+    return ImVec2(pos.x + width - Px(layout::RowPadX) - ctlW,
+                  pos.y + (Px(layout::SettingH) - Px(layout::ToggleH)) * 0.5f);
 }
 } // namespace
 
@@ -263,23 +278,70 @@ bool BoolRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
     return ToggleWidget(dl, id, tpos, value, dt);
 }
 
+bool TextRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
+             const char* label, char* value, int bufSize, float dt) {
+    CardRow(dl, id, pos, width, label, dt);
+    if (!value || bufSize <= 1) return false;
+
+    const float ctlW = Px(150.f);
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + width - Px(layout::RowPadX) - ctlW,
+                                     pos.y + Px(7.f)));
+    ImGui::PushID(id);
+    ImGui::PushItemWidth(ctlW);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Px(8.f), Px(3.f)));
+    const bool changed = ImGui::InputText("##value", value, (size_t)bufSize);
+    ImGui::PopStyleVar();
+    ImGui::PopItemWidth();
+    ImGui::PopID();
+    return changed;
+}
+
+bool SecretRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
+               const char* label, char* value, int bufSize, float dt) {
+    CardRow(dl, id, pos, width, label, dt);
+    if (!value || bufSize <= 1) return false;
+
+    const float ctlW = Px(150.f);
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + width - Px(layout::RowPadX) - ctlW,
+                                     pos.y + Px(7.f)));
+    ImGui::PushID(id);
+    ImGui::PushItemWidth(ctlW);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Px(8.f), Px(3.f)));
+    const bool changed = ImGui::InputText("##value", value, (size_t)bufSize,
+                                          ImGuiInputTextFlags_Password);
+    ImGui::PopStyleVar();
+    ImGui::PopItemWidth();
+    ImGui::PopID();
+    return changed;
+}
+
+// Slider-Reihe: Label 11 #A0A0A5 oben, Wert 11/500 rechts, Track 3px r2,
+// Handle 11px #F1D4D8 r6 — exakt GUI.css "Range controls".
 bool SliderRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
                const char* label, float* value, float mn, float mx,
                const char* fmt, float dt) {
-    CardRow(dl, id, pos, width, label, dt);
     const ImGuiID iid = ImGui::GetID(id);
     const Palette& pal = Pal();
+    const float h = Px(layout::SettingH);
 
-    // Wert rechts oben
+    WRect rowR{ pos, ImVec2(pos.x + width, pos.y + h) };
+    float hover = GetAnim(iid, "hov", 0.f);
+    hover = HoverTowards(hover, rowR.Contains(ImGui::GetIO().MousePos) ? 1.f : 0.f, dt);
+    SetAnim(iid, "hov", hover);
+
+    const float left = pos.x + Px(layout::RowPadX);
+    const float right = pos.x + width - Px(layout::RowPadX);
+
+    dl->AddText(g_fontBody, Px(11.f), ImVec2(left, pos.y + Px(3.f)),
+                ColU32(pal.textMuted), Visible(label));
+
     char val[32];
     snprintf(val, sizeof(val), fmt, *value);
-    DrawTextRight(dl, ImVec2(pos.x + width - Px(14.f), pos.y + Px(8.f)), val,
-                  14.f, ColU32(pal.textBright));
+    DrawTextRight(dl, ImVec2(right, pos.y + Px(3.f)), val, 11.f, ColU32(pal.textBright));
 
-    // Track 4px unten
-    const float trackY = pos.y + Px(32.f);
-    ImVec2 tr{ pos.x + Px(14.f), trackY };
-    ImVec2 br{ pos.x + width - Px(14.f), trackY + Px(4.f) };
+    const float trackY = pos.y + Px(26.f);
+    const ImVec2 tr(left, trackY);
+    const ImVec2 br(right, trackY + Px(layout::TrackH));
     WRect hit{ ImVec2(tr.x - Px(9.f), tr.y - Px(12.f)), ImVec2(br.x + Px(9.f), br.y + Px(12.f)) };
 
     float norm = (mx > mn) ? (*value - mn) / (mx - mn) : 0.f;
@@ -290,12 +352,14 @@ bool SliderRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
 
     dl->AddRectFilled(tr, br, ColU32(pal.track), Px(2.f));
     const float knobX = tr.x + (br.x - tr.x) * knob;
-    if (knobX > tr.x + 1.f)
+    if (knobX > tr.x + 0.5f)
         dl->AddRectFilled(tr, ImVec2(knobX, br.y), ColU32(pal.accent), Px(2.f));
-    const float hov = Held(hit) ? 1.f : 0.f;
-    const float knobR = Px(6.f) + Px(1.5f) * hov;
-    dl->AddCircleFilled(ImVec2(knobX, (tr.y + br.y) * 0.5f), knobR,
-                        ColU32(hov > 0.5f ? pal.textBright : pal.text), 24);
+
+    const float handleD = Px(layout::HandleD);
+    const float cy = (tr.y + br.y) * 0.5f;
+    dl->AddRectFilled(ImVec2(knobX - handleD * 0.5f, cy - handleD * 0.5f),
+                      ImVec2(knobX + handleD * 0.5f, cy + handleD * 0.5f),
+                      ColU32(pal.handle), Px(6.f));
 
     // Interaktion — Drag bleibt "klebrig", bis die Maus losgelassen wird.
     bool dragging = GetAnim(iid, "dg", 0.f) > 0.5f && ImGui::IsMouseDown(0);
@@ -319,6 +383,8 @@ bool SliderRowInt(ImDrawList* dl, const char* id, const ImVec2& pos, float width
     return dragging;
 }
 
+// Choice-Chip: min 27px hoch, r5, Text 10/500 — aus #242426/#A0A0A5,
+// gewaehlt #3A242A/Akzent (GUI.css "2D" / "Corners").
 bool ChoiceRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
                const char* label, int* value, const char* const* options,
                int count, float dt) {
@@ -327,25 +393,28 @@ bool ChoiceRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
     const char* cur = options[*value];
     const Palette& pal = Pal();
 
-    const float tw = MeasureText(cur, 14.f);
-    const float bw = tw + Px(24.f) < Px(84.f) ? Px(84.f) : tw + Px(24.f);
-    ImVec2 bmin(pos.x + width - Px(14.f) - bw, pos.y + Px(11.f));
-    ImVec2 bmax(bmin.x + bw, bmin.y + Px(28.f));
+    const float tw = MeasureText(cur, 10.f);
+    const float bw = (tw + Px(20.f) < Px(60.f)) ? Px(60.f) : tw + Px(20.f);
+    ImVec2 bmin(pos.x + width - Px(layout::RowPadX) - bw,
+                pos.y + (Px(layout::SettingH) - Px(layout::ChipH)) * 0.5f);
+    ImVec2 bmax(bmin.x + bw, bmin.y + Px(layout::ChipH));
     WRect r{ bmin, bmax };
 
-    float hover = GetAnim(ImGui::GetID(id), "ch", 0.f);
+    const ImGuiID iid = ImGui::GetID(id);
+    float hover = GetAnim(iid, "ch", 0.f);
     hover = HoverTowards(hover, r.Contains(ImGui::GetIO().MousePos) ? 1.f : 0.f, dt);
-    SetAnim(ImGui::GetID(id), "ch", hover);
+    SetAnim(iid, "ch", hover);
 
-    dl->AddRectFilled(bmin, bmax, ColU32(Mix(pal.button, pal.buttonHover, hover)), Px(8.f));
-    dl->AddRect(bmin, bmax, ColU32(Mix(pal.border, pal.accentDim, hover)), Px(8.f), 0, Px(1.f));
+    dl->AddRectFilled(bmin, bmax,
+                      ColU32(Mix(pal.button, pal.buttonHover, hover * 0.7f)), Px(5.f));
     DrawTextCentered(dl, ImVec2((bmin.x + bmax.x) * 0.5f, (bmin.y + bmax.y) * 0.5f), cur,
-                     14.f, ColU32(pal.text));
+                     10.f, ColU32(Mix(pal.textMuted, pal.textBright, hover)));
 
     if (Clicked(r, id)) { *value = (*value + 1) % count; return true; }
     return false;
 }
 
+// Key-Chip: 87x24 r5 #303033, Text 9/500. Listening: Akzent-Rahmen.
 bool KeyRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
             const char* label, int* key, int target, float dt) {
     CardRow(dl, id, pos, width, label, dt);
@@ -353,21 +422,22 @@ bool KeyRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
 
     const bool listening = g_keyBinding && g_keyBindTarget == target;
     const char* txt = listening ? "..." : VkToString(*key);
-    const float tw = MeasureText(txt, 14.f);
-    const float bw = (tw + Px(32.f) < Px(90.f)) ? Px(90.f) : tw + Px(32.f);
-    ImVec2 bmin(pos.x + width - Px(14.f) - bw, pos.y + Px(9.f));
-    ImVec2 bmax(bmin.x + bw, bmin.y + Px(32.f));
+    ImVec2 bmin(pos.x + width - Px(layout::RowPadX) - Px(layout::KeyW),
+                pos.y + (Px(layout::SettingH) - Px(layout::KeyH)) * 0.5f);
+    ImVec2 bmax(bmin.x + Px(layout::KeyW), bmin.y + Px(layout::KeyH));
     WRect r{ bmin, bmax };
 
-    float hover = GetAnim(ImGui::GetID(id), "kb", 0.f);
+    const ImGuiID iid = ImGui::GetID(id);
+    float hover = GetAnim(iid, "kb", 0.f);
     hover = HoverTowards(hover, listening || r.Contains(ImGui::GetIO().MousePos) ? 1.f : 0.f, dt);
-    SetAnim(ImGui::GetID(id), "kb", hover);
+    SetAnim(iid, "kb", hover);
 
-    dl->AddRectFilled(bmin, bmax, ColU32(Mix(pal.button, pal.buttonHover, hover)), Px(8.f));
-    dl->AddRect(bmin, bmax, ColU32(Mix(pal.border, listening ? pal.accent : pal.borderStrong, hover)),
-                Px(8.f), 0, Px(1.f));
+    dl->AddRectFilled(bmin, bmax, ColU32(Mix(pal.keyChip, pal.buttonHover, hover * 0.7f)), Px(5.f));
+    if (listening || hover > 0.01f)
+        dl->AddRect(bmin, bmax, ColU32(Mix(pal.borderStrong, pal.accent, listening ? 1.f : hover * 0.5f)),
+                    Px(5.f), 0, Px(1.f));
     DrawTextCentered(dl, ImVec2((bmin.x + bmax.x) * 0.5f, (bmin.y + bmax.y) * 0.5f), txt,
-                     14.f, ColU32(pal.text));
+                     9.f, ColU32(listening ? pal.accent : pal.textBright));
 
     if (Clicked(r, id)) {
         g_keyBindTarget = target;
@@ -392,16 +462,19 @@ float HueOf(const ImVec4& c) {
 }
 } // namespace
 
+// Swatch 17x17 r5, Rahmen rgba(255,255,255,0.15) — GUI.css "Color swatch".
 bool ColorRow(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
               const char* label, float* color4, float dt) {
     CardRow(dl, id, pos, width, label, dt);
     const ImGuiID iid = ImGui::GetID(id);
-    ImVec2 smin(pos.x + width - Px(14.f) - Px(24.f), pos.y + Px(13.f));
-    ImVec2 smax(smin.x + Px(24.f), smin.y + Px(24.f));
+    const float d = Px(17.f);
+    ImVec2 smin(pos.x + width - Px(layout::RowPadX) - d,
+                pos.y + (Px(layout::SettingH) - d) * 0.5f);
+    ImVec2 smax(smin.x + d, smin.y + d);
     WRect r{ smin, smax };
 
-    dl->AddRectFilled(smin, smax, ColU32(ImVec4(color4[0], color4[1], color4[2], color4[3])), Px(6.f));
-    dl->AddRect(smin, smax, ColU32(Pal().borderStrong), Px(6.f), 0, Px(1.f));
+    dl->AddRectFilled(smin, smax, ColU32(ImVec4(color4[0], color4[1], color4[2], color4[3])), Px(5.f));
+    dl->AddRect(smin, smax, IM_COL32(255, 255, 255, 38), Px(5.f), 0, Px(1.f));
 
     float open = GetAnim(iid, "op", 0.f);
     if (Clicked(r, id)) {
@@ -435,16 +508,15 @@ void ColorPickerPopup(ImDrawList* dl, const char* id, const ImVec2& anchorRight,
     float hue = GetAnim(iid, "hue", 0.f);
     ImVec4 cur(color4[0], color4[1], color4[2], color4[3]);
 
-    dl->AddRectFilled(pmin, pmax, ColU32(ImVec4(0.08f, 0.08f, 0.09f, 0.98f)), Px(12.f));
-    dl->AddRect(pmin, pmax, ColU32(pal.borderStrong), Px(12.f), 0, Px(1.f));
+    dl->AddRectFilled(pmin, pmax, IM_COL32(20, 20, 22, 250), Px(8.f));
+    dl->AddRect(pmin, pmax, ColU32(pal.border), Px(8.f), 0, Px(1.f));
 
-    // SV-Feld (x = Sättigung, y = Wert invertiert)
+    // SV-Feld (x = Saettigung, y = Wert invertiert)
     ImVec2 fmin(pmin.x + Px(layout::PickerPad), pmin.y + Px(layout::PickerPad));
     ImVec2 fmax(fmin.x + w - Px(layout::PickerPad) * 2.f, fmin.y + Px(layout::PickerFieldH));
     float hr, hg, hb;
     ImGui::ColorConvertHSVtoRGB(hue, 1.f, 1.f, hr, hg, hb);
     const ImU32 hueCol = ImGui::ColorConvertFloat4ToU32(ImVec4(hr, hg, hb, 1.f));
-    // Weiß→Hue horizontal, transparent→schwarz vertikal
     dl->AddRectFilledMultiColor(fmin, fmax, IM_COL32(255,255,255,255), hueCol, hueCol, IM_COL32(255,255,255,255));
     dl->AddRectFilledMultiColor(fmin, fmax, IM_COL32(0,0,0,0), IM_COL32(0,0,0,0), IM_COL32(0,0,0,255), IM_COL32(0,0,0,255));
 
@@ -477,7 +549,6 @@ void ColorPickerPopup(ImDrawList* dl, const char* id, const ImVec2& anchorRight,
             float nh = (mx - smin.x) / (smax.x - smin.x);
             nh = nh < 0.f ? 0.f : (nh > 1.f ? 1.f : nh);
             SetAnim(iid, "hue", nh);
-            // Hue merken, aus aktueller Farbe S/V retten
             const float cmax = cur.x > cur.y ? (cur.x > cur.z ? cur.x : cur.z) : (cur.y > cur.z ? cur.y : cur.z);
             const float cmin = cur.x < cur.y ? (cur.x < cur.z ? cur.x : cur.z) : (cur.y < cur.z ? cur.y : cur.z);
             const float sat = cmax <= 0.f ? 1.f : (cmax - cmin) / cmax;
@@ -503,9 +574,9 @@ void ColorPickerPopup(ImDrawList* dl, const char* id, const ImVec2& anchorRight,
     SetPickerBlock(pmin, pmax, true);
 }
 
-// ── Sidebar-Item ─────────────────────────────────────────────────────────────
+// ── Sidebar-Item: Pill 194x44 r4 #302025, Icon 20x20, Label 12px ────────────
 bool SideItem(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
-              const char* icon, const char* label, bool active, float dt) {
+              icons::Id icon, const char* label, bool active, float dt) {
     const ImGuiID iid = ImGui::GetID(id);
     const float h = Px(layout::SideItemH);
     WRect r{ pos, ImVec2(pos.x + width, pos.y + h) };
@@ -519,129 +590,104 @@ bool SideItem(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
     SetAnim(iid, "act", act);
 
     const Palette& pal = Pal();
-    if (act > 0.01f)
-        dl->AddRectFilled(pos, r.mx, ColU32(ImVec4(pal.sidebarActive.x, pal.sidebarActive.y, pal.sidebarActive.z, pal.sidebarActive.w * act)), Px(12.f));
-    else if (hover > 0.01f)
-        dl->AddRectFilled(pos, r.mx, ColU32(ImVec4(pal.cardHover.x, pal.cardHover.y, pal.cardHover.z, pal.cardHover.w * hover)), Px(12.f));
-
-    // Icon-Glyph (Icon-Font) links
-    if (g_fontIcon) {
-        ImU32 iconCol = ColU32(pal.textDim);
-        if (act > 0.01f)      iconCol = ColU32(Mix(pal.textDim, pal.accent, act));
-        else if (hover > 0.01f) iconCol = ColU32(Mix(pal.textDim, pal.textBright, hover));
-        dl->AddText(g_fontIcon, Px(16.f),
-                    ImVec2(pos.x + Px(12.f), pos.y + (h - Px(16.f)) * 0.5f - Px(2.f)),
-                    iconCol, icon);
+    if (act > 0.01f) {
+        dl->AddRectFilled(pos, r.mx,
+                          ColU32(ImVec4(pal.sidebarActive.x, pal.sidebarActive.y,
+                                        pal.sidebarActive.z, pal.sidebarActive.w * act)),
+                          Px(layout::CardRadius));
+    } else if (hover > 0.01f) {
+        dl->AddRectFilled(pos, r.mx,
+                          ColU32(ImVec4(pal.card.x, pal.card.y, pal.card.z,
+                                        pal.card.w * hover * 0.9f)),
+                          Px(layout::CardRadius));
     }
-    ImU32 textCol = ColU32(pal.textDim);
-    if (act > 0.01f)      textCol = ColU32(Mix(pal.textDim, pal.textBright, act));
-    else if (hover > 0.01f) textCol = ColU32(Mix(pal.textDim, pal.textBright, hover));
-    dl->AddText(g_fontBody, Px(14.f), ImVec2(pos.x + Px(40.f), pos.y + (h - Px(14.f)) * 0.5f - Px(2.f)),
+
+    // CSS: 20x20-Box bei x+15, Vektorstrich 1.333px → 1.75/24 skaliert.
+    const float iconSize = Px(20.f);
+    ImU32 iconCol = ColU32(Mix(pal.textDim, pal.accent, act));
+    if (act < 0.01f && hover > 0.01f) iconCol = ColU32(Mix(pal.textDim, pal.textBright, hover));
+    icons::Draw(dl, icon, ImVec2(pos.x + Px(15.f) + iconSize * 0.5f, pos.y + h * 0.5f),
+                iconSize, iconCol);
+
+    ImU32 textCol = ColU32(Mix(pal.textDim, pal.textBright, act));
+    if (act < 0.01f && hover > 0.01f) textCol = ColU32(Mix(pal.textDim, pal.textBright, hover * 0.8f));
+    const float labelH = Px(15.f);
+    dl->AddText(g_fontBody, Px(12.f),
+                ImVec2(pos.x + Px(48.f), pos.y + (h - labelH) * 0.5f),
                 textCol, label);
 
     return Clicked(r, id);
 }
 
-// ── Modul-Karte ──────────────────────────────────────────────────────────────
-bool ModuleCard(ImDrawList* dl, const char* id, const ImVec2& pos,
-                float width, float height, const char* name,
-                const char* desc, bool* enabled, float dt, bool selected) {
+// ── Master-Switch-Karte: 660x72 r4, Slab 32x32 r8, Toggle rechts ────────────
+bool MasterCard(ImDrawList* dl, const char* id, const ImVec2& pos, float width,
+                const char* name, const char* desc, bool* enabled, float dt,
+                icons::Id icon) {
     const ImGuiID iid = ImGui::GetID(id);
+    const float height = Px(72.f);
     WRect r{ pos, ImVec2(pos.x + width, pos.y + height) };
 
     float hover = GetAnim(iid, "hov", 0.f);
     hover = HoverTowards(hover, r.Contains(ImGui::GetIO().MousePos) ? 1.f : 0.f, dt);
     SetAnim(iid, "hov", hover);
-    const float t = EaseOutCubic(hover);
-    const float lift = Px(2.f) * t;
-    const ImVec2 cmin(pos.x, pos.y - lift);
-    const ImVec2 cmax(pos.x + width, pos.y + height - lift);
 
-    // AN/AUS-Rampe: treibt Border, Tint, Titel und Status-Punkt.
     float enA = GetAnim(iid, "ena", *enabled ? 1.f : 0.f);
     enA = HoverTowards(enA, *enabled ? 1.f : 0.f, dt, 180.f);
     SetAnim(iid, "ena", enA);
     const float e = EaseOutCubic(enA);
+    const float t = EaseOutCubic(hover);
 
     const Palette& pal = Pal();
+    dl->AddRectFilled(pos, r.mx, ColU32(Mix(pal.card, pal.cardHover, t * 0.8f)),
+                      Px(layout::CardRadius));
+    // CSS: Border bleibt #303033 — nur der Toggle faerbt sich mit dem Akzent.
+    dl->AddRect(pos, r.mx, ColU32(Mix(pal.border, pal.accentDim, t * 0.5f)),
+                 Px(layout::CardRadius), 0, Px(1.f));
 
-    // Basis-Karte (Hover hebt leicht an)
-    Surface(dl, cmin, cmax, Px(layout::CardRadius), Mix(pal.card, pal.cardHover, t));
-    // Eingeschaltet: Akzent-Tint drueber (accentSoft, anteilig) + Akzent-Leiste oben
-    if (e > 0.01f) {
-        ImVec4 tint = pal.accentSoft;
-        tint.w *= e;
-        dl->AddRectFilled(cmin, cmax, ColU32(tint), Px(layout::CardRadius));
-        const float stripH = Px(3.f);
-        dl->AddRectFilled(ImVec2(cmin.x + Px(layout::CardRadius), cmin.y),
-                          ImVec2(cmax.x - Px(layout::CardRadius), cmin.y + stripH),
-                          ColU32(ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, e)),
-                          stripH * 0.5f);
-    }
-    // Rand: aus = hauchfein (Hover: accentDim), an = Akzent, Panel offen = dicker
-    ImVec4 borderCol = Mix(Mix(pal.border, pal.accentDim, t), pal.accent, e);
-    dl->AddRect(cmin, cmax, ColU32(borderCol), Px(layout::CardRadius), 0, Px(1.f));
-    if (selected)
-        dl->AddRect(ImVec2(cmin.x - Px(1.f), cmin.y - Px(1.f)),
-                    ImVec2(cmax.x + Px(1.f), cmax.y + Px(1.f)),
-                    ColU32(pal.accent), Px(layout::CardRadius) + Px(1.f), 0, Px(1.5f));
+    // Status-Symbol 32x32 r8: #242426 aus, #352126 an.
+    const float slabD = Px(32.f);
+    const ImVec2 smin(pos.x + Px(20.f), pos.y + Px(20.f));
+    const ImVec2 smax(smin.x + slabD, smin.y + slabD);
+    dl->AddRectFilled(smin, smax, ColU32(Mix(pal.button, pal.accentDeep, e)), Px(8.f));
+    icons::Draw(dl, icon, ImVec2((smin.x + smax.x) * 0.5f, (smin.y + smax.y) * 0.5f),
+                Px(18.f), ColU32(Mix(pal.textMuted, pal.accent, e)));
 
-    // Titel: an = hell, aus = gedimmt — sofort erkennbar
-    dl->AddText(g_fontBody, Px(16.f), ImVec2(cmin.x + Px(20.f), cmin.y + Px(20.f)),
-                ColU32(Mix(pal.textDim, pal.textBright, 0.25f + 0.75f * e)), name);
-    char elided[192];
-    ElideText(elided, sizeof(elided), desc, width - Px(20.f) - Px(56.f), 13.f);
-    dl->AddText(g_fontBody, Px(13.f), ImVec2(cmin.x + Px(20.f), cmin.y + Px(46.f)),
-                ColU32(e > 0.5f ? pal.textDim : pal.textFaint), elided);
+    // Titel 14/600 bei x+66/+16, Sub 11/400 bei +66/+40.
+    const float textX = pos.x + Px(66.f);
+    const float toggleLeft = r.mx.x - Px(20.f) - Px(layout::ToggleW);
+    char title[128];
+    ElideText(title, sizeof(title), name, toggleLeft - textX - Px(16.f), 14.f);
+    dl->AddText(g_fontBody, Px(14.f), ImVec2(textX, pos.y + Px(16.f)),
+                ColU32(pal.textBright), title);
 
-    // Status-Zeile unten links: Punkt + AN/AUS
-    {
-        const float sy = cmax.y - Px(28.f);
-        const ImVec2 dotC(cmin.x + Px(26.f), sy + Px(7.f));
-        dl->AddCircleFilled(dotC, Px(5.f), ColU32(Mix(pal.textFaint, pal.positive, e)), 16);
-        dl->AddText(g_fontBody, Px(13.f), ImVec2(cmin.x + Px(38.f), sy),
-                    ColU32(Mix(pal.textFaint, pal.positive, e)),
-                    *enabled ? "AN" : "AUS");
-        // Rechts unten: Hinweis, dass Rechtsklick das Setup oeffnet
-        const char* hint = selected ? "OFFEN »" : "Setup »";
-        ImFont* f = g_fontBody ? g_fontBody : ImGui::GetFont();
-        ImVec2 ts = f->CalcTextSizeA(Px(12.f), FLT_MAX, 0.f, hint);
-        dl->AddText(f, Px(12.f),
-                    ImVec2(cmax.x - Px(16.f) - ts.x, sy + Px(1.f)),
-                    ColU32(selected ? pal.accent : pal.textFaint), hint);
-    }
+    char subElided[192];
+    ElideText(subElided, sizeof(subElided), desc, toggleLeft - textX - Px(16.f), 11.f);
+    dl->AddText(g_fontBody, Px(11.f), ImVec2(textX, pos.y + Px(40.f)),
+                ColU32(pal.textMuted), subElided);
 
-    // Toggle oben rechts (eigenes Hit-Rect, weisser Thumb)
-    const ImVec2 tpos(cmax.x - Px(56.f), cmin.y + Px(20.f));
+    // Toggle 30x17 rechts (CSS "Enabled" bei 610/27 in 660er Karte).
+    const ImVec2 tpos(toggleLeft, pos.y + Px(27.f));
     WRect tr{ tpos, ImVec2(tpos.x + Px(layout::ToggleW), tpos.y + Px(layout::ToggleH)) };
-    if (tr.Contains(ImGui::GetIO().MousePos)) {
-        const bool leftT = Clicked(tr, id);
-        const bool rightT = RightClicked(tr, id);
-        if (leftT) { *enabled = !*enabled; }
-        float anim = GetAnim(iid, "tgl", *enabled ? 1.f : 0.f);
-        anim = HoverTowards(anim, *enabled ? 1.f : 0.f, dt, 200.f);
-        SetAnim(iid, "tgl", anim);
-        const float te = EaseOutCubic(anim);
-        dl->AddRectFilled(tpos, tr.mx, ColU32(Mix(pal.track, pal.accent, te)), Px(layout::ToggleH) * 0.5f);
-        const float thumbD = Px(layout::ThumbD);
-        const float pad = Px(layout::TogglePad);
-        const float travel = Px(layout::ToggleW) - thumbD - pad * 2.f;
-        const float cx = tpos.x + pad + thumbD * 0.5f + travel * EaseOutBack(te);
-        const float cy = tpos.y + Px(layout::ToggleH) * 0.5f;
-        dl->AddCircleFilled(ImVec2(cx, cy), thumbD * 0.5f, ColU32(pal.textBright), 20);
-        // Toggle-Links klick ist verbraucht (kein Karten-Toggle),
-        // Rechtsklick auf dem Toggle oeffnet trotzdem das Panel.
-        return rightT;
-    }
+    float anim = GetAnim(iid, "tgl", *enabled ? 1.f : 0.f);
+    anim = HoverTowards(anim, *enabled ? 1.f : 0.f, dt, 200.f);
+    SetAnim(iid, "tgl", anim);
+    const float te = EaseOutCubic(anim);
+    dl->AddRectFilled(tpos, tr.mx, ColU32(Mix(pal.toggleOff, pal.accent, te)),
+                      Px(layout::ToggleH) * 0.5f);
+    const float thumbD = Px(layout::ThumbD);
+    const float pad = Px(layout::TogglePad);
+    const float travel = Px(layout::ToggleW) - thumbD - pad * 2.f;
+    const float cx = tpos.x + pad + thumbD * 0.5f + travel * te;
+    const float cy = tpos.y + Px(layout::ToggleH) * 0.5f;
+    dl->AddRectFilled(ImVec2(cx - thumbD * 0.5f, cy - thumbD * 0.5f),
+                      ImVec2(cx + thumbD * 0.5f, cy + thumbD * 0.5f),
+                      ColU32(Mix(pal.thumbOff, pal.thumbOn, te)), Px(6.f));
+    if (Clicked(tr, id)) { *enabled = !*enabled; }
 
-    // Rechtsklick auf der Karte → Settings-Panel (wird vom Aufrufer getoggelt)
-    if (RightClicked(r, id)) return true;
-    // Linksklick auf der Karte → Modul direkt an/aus, kein Panel
-    if (Clicked(r, id)) { *enabled = !*enabled; }
     return false;
 }
 
-// ── Pill-Button ──────────────────────────────────────────────────────────────
+// ── Pill-Button: Chip-Sprache (27px r5, Text 10/500) ────────────────────────
 bool PillButton(ImDrawList* dl, const char* id, const ImVec2& pos,
                 float width, float height, const char* label, float dt) {
     const ImGuiID iid = ImGui::GetID(id);
@@ -651,13 +697,15 @@ bool PillButton(ImDrawList* dl, const char* id, const ImVec2& pos,
     SetAnim(iid, "hov", hover);
 
     const Palette& pal = Pal();
-    dl->AddRectFilled(pos, r.mx, ColU32(Mix(pal.button, pal.buttonHover, hover)), Px(8.f));
-    dl->AddRect(pos, r.mx, ColU32(Mix(pal.border, pal.accentDim, hover)), Px(8.f), 0, Px(1.f));
+    const float radius = Px(5.f);
+    dl->AddRectFilled(pos, r.mx, ColU32(Mix(pal.button, pal.buttonHover, hover)), radius);
+    dl->AddRect(pos, r.mx, ColU32(Mix(pal.border, pal.accentDim, hover)), radius, 0, Px(1.f));
     DrawTextCentered(dl, ImVec2((pos.x + r.mx.x) * 0.5f, (pos.y + r.mx.y) * 0.5f), label,
-                     14.f, ColU32(pal.text));
+                     10.f, ColU32(Mix(pal.text, pal.textBright, hover)));
     return Clicked(r, id);
 }
 
+// Flache Label-Zeile (HUD-Editor-Steuerleiste, Info-Zeilen).
 void LabeledCard(ImDrawList* dl, const char* id, const ImVec2& pos,
                  float width, const char* label, float dt) {
     const ImGuiID iid = ImGui::GetID(id);
@@ -666,9 +714,15 @@ void LabeledCard(ImDrawList* dl, const char* id, const ImVec2& pos,
     hover = HoverTowards(hover, r.Contains(ImGui::GetIO().MousePos) ? 1.f : 0.f, dt);
     SetAnim(iid, "hov", hover);
     const Palette& pal = Pal();
-    Surface(dl, pos, r.mx, Px(layout::SettingRad), Mix(pal.setting, pal.settingHover, hover));
-    dl->AddRect(pos, r.mx, ColU32(Mix(pal.border, pal.accentDim, hover)), Px(layout::SettingRad), 0, Px(1.f));
-    dl->AddText(g_fontBody, Px(14.f), ImVec2(pos.x + Px(14.f), pos.y + Px(8.f)), ColU32(pal.text), label);
+    if (hover > 0.005f) {
+        const ImVec4 tint(pal.cardHover.x, pal.cardHover.y, pal.cardHover.z,
+                          pal.cardHover.w * hover * 0.55f);
+        dl->AddRectFilled(pos, r.mx, ColU32(tint), Px(layout::SettingRad));
+    }
+    const float labelH = Px(15.f);
+    dl->AddText(g_fontBody, Px(12.f),
+                ImVec2(pos.x + Px(layout::RowPadX), pos.y + (Px(layout::SettingH) - labelH) * 0.5f),
+                ColU32(pal.textMuted), Visible(label));
 }
 
 }  // namespace ui

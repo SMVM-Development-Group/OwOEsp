@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Recoil.h"
+#include "Aimbot.h"
 #include "Cache.h"
 #include "Weapons.h"
 #include "../core/Globals.h"
@@ -71,6 +72,12 @@ void RunRecoilControl(const GameCache& cache, int scrH) {
         if (g_cfg.recoilMode == 1 && sc > g_cfg.recoilModeShots) shouldMove = false;
         if (g_cfg.recoilMode == 2 && sc <= g_cfg.recoilModeShots) shouldMove = false;
         if (g_cfg.recoilMaxShots > 0 && sc > g_cfg.recoilMaxShots) shouldMove = false;
+        // Aim-Modul fuehrt gerade -> wir halten still. Das Ziel wird schon mit
+        // der gepunchten View projiziert, der Assist zentriert die Kugel also
+        // selbst; unsere Korrektur wuerde das Fadenkreuz wieder wegziehen.
+        // Buchhaltung (Punch-/Schuss-Tracking) laeuft weiter -> kein
+        // Rueckstands-Delta, wenn der Aim loslaesst.
+        if (g_cfg.recoilAimComp && AimSteeringActive()) shouldMove = false;
 
         float sens = g_cfg.recoilSensitivity;
         if (sens < 0.1f) sens = 2.5f;

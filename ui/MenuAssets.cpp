@@ -6,7 +6,11 @@
 #include <vector>
 #ifdef _WIN32
 #include <wincodec.h>
+#include <objbase.h>   // CreateStreamOnHGlobal (eingebettete Assets aus dem Speicher)
+#include <cctype>      // toupper (Resource-Namen)
+#include <cstring>     // memcpy
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 #else
 #define STB_IMAGE_IMPLEMENTATION
 #include "../platform/stb_image.h"
@@ -89,6 +93,116 @@ cleanup:
     return srv;
 }
 
+// RCDATA-Asset aus der eigenen EXE lesen ("LOGO.PNG"/"AVATAR.PNG" aus
+// resources/MenuAssets.rc). ACHTUNG: rc.exe (v145) speichert String-Namen
+// INKLUSIVE der Anfuehrungszeichen und in GROSSSCHRIFT — der Lookup braucht
+// deshalb genau die Form "\"NAME\"" in Upper (verifiziert per EnumResourceNames).
+const void* EmbeddedAsset(const char* name, DWORD& outSize) {
+    char key[68];
+    size_t n = strlen(name);
+    if (n == 0 || n + 3 > sizeof(key)) return nullptr;
+    key[0] = '"';
+    for (size_t i = 0; i < n; i++)
+        key[1 + i] = (char)toupper((unsigned char)name[i]);
+    key[1 + n] = '"';
+    key[2 + n] = '\0';
+    HRSRC hRes = FindResourceA(nullptr, key, MAKEINTRESOURCEA(10)); // RT_RCDATA
+    if (!hRes) return nullptr;
+    HGLOBAL hGlob = LoadResource(nullptr, hRes);
+    if (!hGlob) return nullptr;
+    DWORD size = SizeofResource(nullptr, hRes);
+    const char* data = (const char*)LockResource(hGlob);
+    if (!data || size == 0) return nullptr;
+    outSize = size;
+    return data;
+}
+
+// Wie LoadPng, aber aus Speicher (eingebettete Assets - kein assets\-Ordner
+// noetig): HGLOBAL -> IStream -> WIC-Decoder, danach identischer Textur-Pfad.
+OwO_Tex LoadPngMem(const void* data, size_t size, ID3D11Device* device) {
+    if (!device || !data || size == 0) return nullptr;
+
+    HRESULT hr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmapDecoder*  decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter*  conv  = nullptr;
+    IStream* stream = nullptr;
+
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (!hMem) return nullptr;
+    {
+        void* dst = GlobalLock(hMem);
+        if (!dst) { GlobalFree(hMem); return nullptr; }
+        memcpy(dst, data, size);
+        GlobalUnlock(hMem);
+    }
+    hr = CreateStreamOnHGlobal(hMem, TRUE, &stream); // TRUE: Stream gibt hMem frei
+    if (FAILED(hr) || !stream) {
+        if (stream) stream->Release();
+        else        GlobalFree(hMem);
+        return nullptr;
+    }
+
+    hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                          IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) goto cleanup;
+
+    hr = factory->CreateDecoderFromStream(stream, nullptr,
+                                          WICDecodeMetadataCacheOnLoad, &decoder);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = factory->CreateFormatConverter(&conv);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
+                          WICBitmapDitherTypeNone, nullptr, 0.f,
+                          WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) goto cleanup;
+
+    {
+        UINT w = 0, h = 0;
+        conv->GetSize(&w, &h);
+        if (w == 0 || h == 0) goto cleanup;
+
+        std::vector<uint8_t> pixels((size_t)w * h * 4);
+        conv->CopyPixels(nullptr, w * 4, (UINT)pixels.size(), pixels.data());
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA sd{};
+        sd.pSysMem = pixels.data();
+        sd.SysMemPitch = w * 4;
+
+        ID3D11Texture2D* tex = nullptr;
+        hr = device->CreateTexture2D(&td, &sd, &tex);
+        if (SUCCEEDED(hr) && tex) {
+            device->CreateShaderResourceView(tex, nullptr, &srv);
+            tex->Release();
+        }
+    }
+
+cleanup:
+    if (stream)  stream->Release(); // gibt hMem mit frei (fDeleteOnRelease)
+    if (conv)    conv->Release();
+    if (frame)   frame->Release();
+    if (decoder) decoder->Release();
+    if (factory) factory->Release();
+    return srv;
+}
+
 std::wstring ExeDir() {
     wchar_t buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
@@ -101,9 +215,19 @@ std::wstring ExeDir() {
 } // namespace
 
 void LoadMenuAssets(ID3D11Device* device) {
-    std::wstring dir = ExeDir() + L"\\assets\\";
-    g_texLogo = LoadPng((dir + L"logo.png").c_str(), device);
-    g_texFoto = LoadPng((dir + L"avatar.png").c_str(), device);
+    // Quelle 1: eingebettete RCDATA (resources/MenuAssets.rc) - kein Ordner noetig.
+    // Quelle 2: assets\ neben der EXE (Fallback, portabel).
+    const std::wstring dir = ExeDir() + L"\\assets\\";
+    DWORD sz = 0;
+    if (const void* p = EmbeddedAsset("LOGO.PNG", sz))
+        g_texLogo = LoadPngMem(p, sz, device);
+    else
+        g_texLogo = LoadPng((dir + L"logo.png").c_str(), device);
+    sz = 0;
+    if (const void* p = EmbeddedAsset("AVATAR.PNG", sz))
+        g_texFoto = LoadPngMem(p, sz, device);
+    else
+        g_texFoto = LoadPng((dir + L"avatar.png").c_str(), device);
 }
 
 void ReleaseMenuAssets() {

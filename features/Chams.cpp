@@ -63,9 +63,18 @@ struct Tracked {
     uint8_t   span[0x22] = {};
     bool      spanOk   = false;   // Cache gültig?
     uint32_t  spanMs   = 0;       // wann gelesen (1×/s Auffrischung)
+    // Crash-Fix 24.10.2026: Identitätsbeweis vor jedem Write —
+    // span  = letzter von uns geschriebener Inhalt,
+    // anchor= frisch gelesener Spielzustand direkt VOR unserem Write.
+    uint8_t   anchor[0x22] = {};
+    bool      anchorOk = false;
 };
 
 Tracked s_track[96];
+
+// Diagnose (nur Chams-Thread): wie oft der Write tatsaechlich rausgeht.
+static uint32_t s_glowWrites = 0;
+static uint32_t s_glowSkips  = 0;
 
 inline uint32_t PackColor(const float c[4]) {
     auto ch = [](float v) -> uint32_t {
@@ -91,8 +100,21 @@ inline uint32_t PackHealthColor(int hp) {
     return ch(r) | (ch(g) << 8) | ((uint32_t)30 << 16) | (0xFFu << 24);
 }
 
-// EIN Write über m_iGlowType..m_bGlowing. Unsere vier Felder werden jeden
-// Aufruf frisch gepatcht; alle anderen Bytes kommen aus dem Read-Cache.
+// EIN Write über m_iGlowType..m_bGlowing — mit Identitätsbeweis:
+//
+// CRASH-FIX 24.10.2026 (Rundenstart-AV in animationsystem.dll): Bei einem
+// Rundenstart werden Pawns/Items/C4 freigegeben und ihr Heap sofort wieder
+// benutzt. Der alte Code schrieb bis zu 1 s lang den GECACHEDTEN 0x22-Block
+// beim später von jemand anderem belegten Ziel (Blind-Write) — die Engine
+// las danach zerstörte Pointer und crashte im Animation-Job.
+//
+// Jeder Burst liest den Block jetzt FRISCH und schreibt nur, wenn der
+// Inhalt exakt (a) unserem letzten Write entspricht ODER (b) dem letzten
+// Spielzustand direkt vor unserem Write (das Spiel resetet Glow-Flags
+// frame-weise — genau dieses Reset-Pattern ist die zweite Signatur).
+// Heap-Reuse mit byteidentischen 0x22 Bytes ist praktisch ausgeschlossen.
+// Im Zweifel: kein Write, Cache verwerfen (Slot wird vom Cleanup-Pass
+// freigegeben). Kostet pro Burst einen Read mehr — vertretbar gegen den Crash.
 bool WriteGlowSpan(Tracked& t, uintptr_t pawn, bool on, uint32_t color, uint32_t nowMs) {
     if (!pawn || !schemas::m_Glow) return false;
     const uintptr_t spanStart = pawn + schemas::m_Glow + schemas::m_iGlowType;
@@ -102,19 +124,67 @@ bool WriteGlowSpan(Tracked& t, uintptr_t pawn, bool on, uint32_t color, uint32_t
     const size_t    offOn     = schemas::m_bGlowing - schemas::m_iGlowType;                    // 0x21
     if (spanLen == 0 || spanLen > sizeof(t.span)) return false;
     if (offColor + 4 > spanLen || offElig >= spanLen || offOn >= spanLen) return false;
+    (void)nowMs; // Span-Cache (1-ms-Refresh-Logik) durch Frische-Identitätscheck ersetzt
 
-    if (!t.spanOk || nowMs - t.spanMs > 1000) {
-        if (!g_mem.ReadBuffer(spanStart, t.span, spanLen)) { t.spanOk = false; return false; }
-        t.spanOk = true;
-        t.spanMs = nowMs;
+    uint8_t cur[0x22];
+    if (!g_mem.ReadBuffer(spanStart, cur, spanLen)) {
+        t.spanOk = false; t.anchorOk = false;
+        return false;
+    }
+    // Offset-Sanity: bei falschem/stale m_Glow liest der Block Müll. Glow-Typ
+    // ist 0..3, die beiden Flags sind bool (0/1) — alles andere = nicht
+    // schreiben (verhindert Heap-Korruption nach einem CS2-Update).
+    {
+        int32_t curType = 0;
+        memcpy(&curType, cur, sizeof(curType));
+        if (curType < 0 || curType > 7) {
+            t.spanOk = false; t.anchorOk = false;
+            return false;
+        }
+        if (cur[offElig] > 1 || cur[offOn] > 1) {
+            t.spanOk = false; t.anchorOk = false;
+            return false;
+        }
+    }
+    if (t.spanOk || t.anchorOk) {
+        const bool isOurs  = t.spanOk   && memcmp(cur, t.span,   spanLen) == 0;
+        const bool isReset = t.anchorOk && memcmp(cur, t.anchor, spanLen) == 0;
+        if (!isOurs && !isReset) {
+            // Frei gegangen/neu belegt — NICHT schreiben.
+            t.spanOk = false; t.anchorOk = false;
+            return false;
+        }
+    }
+    // Erster Kontakt: frisch gelesener Inhalt ist der Anker (lebender Block),
+    //GetProcAddress geprüft über den Sweep im Thread-Takt — Snapshot frisch genug.
+
+    memcpy(t.anchor, cur, spanLen);
+    t.anchorOk = true;
+
+    // Ziel-Zustand aus dem gelesenen Block bauen.
+    uint8_t want[0x22];
+    memcpy(want, cur, spanLen);
+    const int32_t type = on ? kGlowOutline : 0;
+    memcpy(want, &type, sizeof(type));
+    memcpy(want + offColor, &color, sizeof(color));
+    want[offElig] = on ? 1 : 0;
+    want[offOn]   = on ? 1 : 0;
+
+    // Steht der Block schon exakt so, ist der WriteBuffer reine Last: ein WPM
+    // in ein fremdes 41-MB-Image kostet Page-Walk und Cache-Misses im SPIEL,
+    // nicht bei uns. Bei 1-kHz-Bursts x2 war das der groesste Einzelposten
+    // neben dem Overlay-Present.
+    if (memcmp(cur, want, spanLen) == 0) {
+        memcpy(t.span,   cur, spanLen);
+        memcpy(t.anchor, cur, spanLen);
+        t.spanOk   = true;
+        t.anchorOk = true;
+        ++s_glowSkips;
+        return true;
     }
 
-    const int32_t type = on ? kGlowOutline : 0;
-    memcpy(t.span, &type, sizeof(type));
-    memcpy(t.span + offColor, &color, sizeof(color));
-    t.span[offElig] = on ? 1 : 0;
-    t.span[offOn]   = on ? 1 : 0;
-
+    memcpy(t.span, want, spanLen);
+    ++s_glowWrites;
     return g_mem.WriteBuffer(spanStart, t.span, spanLen);
 }
 
@@ -124,7 +194,7 @@ void ClearAllTracked() {
     for (auto& e : s_track) {
         if (e.pawn && e.on) WriteGlowSpan(e, e.pawn, false, 0, nowMs);
         e.pawn = 0; e.on = false; e.seen = false; e.wantOn = false;
-        e.color = 0; e.spanOk = false;
+        e.color = 0; e.spanOk = false; e.anchorOk = false;
     }
 }
 
@@ -140,15 +210,31 @@ Tracked* AllocSlot(uintptr_t addr) {
 void ChamsThread() {
     while (!g_stopThread.load(std::memory_order_relaxed)) {
         const uint32_t nowMs = (uint32_t)GetTickCount();
+        // SignOn-Gate: Glow-Writes erst nach FULL — Entity-Heap wird beim
+        // Connect/Map-Load recycelt; Blind-Writes → Steam-Logon-Crash.
+        // Build-Gate: nach einem CS2-Update erst schreiben, wenn die Offsets
+        // für den neuen client.dll-Build verifiziert sind (stale m_Glow/Entity-
+        // Pointer waren die zweite Crash-Quelle beim Rundenstart).
+        const bool writesOk = offsetsupdater::WritesAllowed();
         const bool want = g_mem.IsValid() && g_client && schemas::m_Glow &&
-                          g_cfg.chamsEnable;
+                          g_cfg.chamsEnable && writesOk && IsFullyInGame();
 
         if (!want) {
-            // Deaktiviert oder Handle weg: einmal sauber abschalten, dann
-            // Stillstand (kein Write-Spam im Toggle-Off-Zustand).
             bool anyTracked = false;
             for (auto& e : s_track) if (e.pawn) { anyTracked = true; break; }
-            if (anyTracked) ClearAllTracked();
+            if (anyTracked) {
+                if (writesOk) {
+                    // Deaktiviert: Glows sauber ausschalten.
+                    ClearAllTracked();
+                } else {
+                    // Offsets unverifiziert: NICHT schreiben, nur Slots fallen
+                    // lassen (alte Glows verblassen mit der Entity selbst).
+                    for (auto& e : s_track) {
+                        e.pawn = 0; e.on = false; e.seen = false; e.wantOn = false;
+                        e.color = 0; e.spanOk = false; e.anchorOk = false;
+                    }
+                }
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(120));
             continue;
         }
@@ -285,7 +371,25 @@ void ChamsThread() {
             } else if (!e.seen && nowMs - e.lastMs > 3000) {
                 e.pawn   = 0;   // Slot freigeben
                 e.spanOk = false;
+                e.anchorOk = false;
                 e.color  = 0;
+            }
+        }
+
+        // Diagnose: Write-Quote (1x/5 s). Zeigt, ob das Spiel den Glow-Block
+        // wirklich jeden Frame zuruecksetzt (dann schreiben wir weiter mit)
+        // oder ob die Writes reine Wiederholung waren (dann ist das der
+        // groesste CPU-Fresser neben dem Overlay-Present).
+        {
+            static DWORD    s_lastStat = 0;
+            static uint32_t s_lastW = 0, s_lastS = 0;
+            const DWORD nowStat = GetTickCount();
+            if (nowStat - s_lastStat > 5000) {
+                printf("[chams] writes=%u skips=%u /5s (tracked=%d)\n",
+                       s_glowWrites - s_lastW, s_glowSkips - s_lastS, wanted);
+                s_lastW = s_glowWrites;
+                s_lastS = s_glowSkips;
+                s_lastStat = nowStat;
             }
         }
 

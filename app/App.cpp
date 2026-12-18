@@ -12,6 +12,7 @@
 #include "../features/Bhop.h"
 #include "../features/Chams.h"
 #include "../features/MouseSmooth.h"
+#include "../features/AutoChat.h"
 #include "../features/ESP.h"
 #include "../render/Renderer.h"
 #include "../ui/Menu.h"
@@ -236,6 +237,8 @@ int main() {
     g_chamsThread = std::thread(ChamsThread);
     printf("[+] Chams-Thread gestartet (Glow, UC-Standard)\n");
     g_smoothThread = std::thread(MouseSmoothThread);
+    g_autoChatThread = std::thread(AutoChatThread);
+    printf("[+] AutoChat-Thread gestartet (Chat-Log braucht -condebug)\n");
 
     // ── Main-Loop ─────────────────────────────────────────────────────────────
     bool done = false;
@@ -255,10 +258,10 @@ int main() {
         }
         if (done) break;
 
-        // Game-Fenster-Position tracken / Schliessen erkennen (50ms: kein
-        // hinterherhängendes Overlay mehr beim Moven/Resizen)
+        // Game-Fenster-Position tracken / Schliessen erkennen (8ms: das Overlay
+        // soll beim Moven/Resizen nicht sichtbar hinterherziehen)
         DWORD now = GetTickCount();
-        if (now - lastWindowCheck > 50) {
+        if (now - lastWindowCheck > 8) {
             lastWindowCheck = now;
             if (g_gameWnd && IsWindow(g_gameWnd)) {
                 RECT crc;
@@ -278,7 +281,7 @@ int main() {
         }
 #else
     // Linux: GLFW pumpt Events im Renderer (PollEvents in DirectRenderFrame).
-    // Hier: Game-Geometrie tracken (50ms) + Quit-Signal + Hotkeys.
+    // Hier: Game-Geometrie tracken (8ms) + Quit-Signal + Hotkeys.
     static int s_lastX = -1, s_lastY = -1, s_lastW = 0, s_lastH = 0;
     static DWORD lastWindowCheck = 0;
 
@@ -286,7 +289,7 @@ int main() {
         if (OwO_WantQuit()) { done = true; break; }
 
         DWORD now = GetTickCount();
-        if (now - lastWindowCheck > 50) {
+        if (now - lastWindowCheck > 8) {
             lastWindowCheck = now;
             int gx = 0, gy = 0, gw = 0, gh = 0;
             if (OwO_GameRect(&gx, &gy, &gw, &gh)) {
@@ -336,6 +339,7 @@ int main() {
     if (g_bhopThread.joinable()) g_bhopThread.join();
     if (g_chamsThread.joinable()) g_chamsThread.join();
     if (g_smoothThread.joinable()) g_smoothThread.join();
+    if (g_autoChatThread.joinable()) g_autoChatThread.join();
     printf("[+] Reader-Thread beendet\n");
 
     ReleaseItemTextures();

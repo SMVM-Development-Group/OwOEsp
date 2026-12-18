@@ -1,0 +1,14 @@
+// AUTO-GENERIERT von tools/gen_radar_assets.ps1 - nicht von Hand editieren.
+#include <windows.h>
+
+"MAPS.JSON" RCDATA "..\\radar\\maps.json"
+"DE_ANCIENT.PNG" RCDATA "..\\radar\\de_ancient.png"
+"DE_ANUBIS.PNG" RCDATA "..\\radar\\de_anubis.png"
+"DE_CACHE.PNG" RCDATA "..\\radar\\de_cache.png"
+"DE_DUST2.PNG" RCDATA "..\\radar\\de_dust2.png"
+"DE_INFERNO.PNG" RCDATA "..\\radar\\de_inferno.png"
+"DE_MIRAGE.PNG" RCDATA "..\\radar\\de_mirage.png"
+"DE_NUKE.PNG" RCDATA "..\\radar\\de_nuke.png"
+"DE_OVERPASS.PNG" RCDATA "..\\radar\\de_overpass.png"
+"DE_TRAIN.PNG" RCDATA "..\\radar\\de_train.png"
+"DE_VERTIGO.PNG" RCDATA "..\\radar\\de_vertigo.png"

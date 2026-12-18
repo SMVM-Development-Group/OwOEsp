@@ -1,14 +1,15 @@
 #pragma once
 // inject/GameOffsets.h — EIN Ort für alle internen Offsets.
-// Quelle: Downloads\output\offsets.json + client_dll.json (Dump 09.10. 18:35).
+// Quelle: a2x/cs2-dumper output/offsets.json + client_dll.json
+// (Dump 23.10.2026, Game-Build 14192).
 // Bei CS2-Update: Werte aus frischem Dump hier nachziehen (Chams.cpp und
 // OverlayESP.cpp nutzen beide diese Datei).
 #include <cstdint>
 
 namespace injoff {
-constexpr uintptr_t kDwEntityList = 0x2711598;
-constexpr uintptr_t kDwLocalPlayerController = 0x25338A8;
-constexpr uintptr_t kDwViewMatrix = 0x2561CD0;
+constexpr uintptr_t kDwEntityList = 0x271C8B8;
+constexpr uintptr_t kDwLocalPlayerController = 0x253EEF8;
+constexpr uintptr_t kDwViewMatrix = 0x256CFE0;
 constexpr uintptr_t kMHPlayerPawn = 0x92C; // CCSPlayerController::m_hPlayerPawn
 constexpr uintptr_t kMIHealth = 0x34C;     // C_BaseEntity::m_iHealth
 constexpr uintptr_t kMITeamNum = 0x3E7;     // C_BaseEntity::m_iTeamNum (uint8!)

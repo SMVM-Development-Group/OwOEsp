@@ -77,6 +77,8 @@ namespace schemas {
     inline uintptr_t m_bHasDefuser;
     inline uintptr_t m_flThrowStrength;
     inline uintptr_t m_bPinPulled;
+    inline uintptr_t m_nSubclassID;     // Waffen-Entity → +8 = CCSWeaponBaseVData*
+    inline uintptr_t m_flThrowVelocity; // CCSWeaponBaseVData: Basis-Wurfgeschwindigkeit
     // Util-Radius: Smoke-Volumen + Inferno-Flammen (Stand 01.10.2026)
     inline uintptr_t m_vSmokeDetonationPos; // C_SmokeGrenadeProjectile 0x1378
     inline uintptr_t m_bDidSmokeEffect;     // C_SmokeGrenadeProjectile 0x1364
@@ -102,15 +104,40 @@ namespace schemas {
     inline uintptr_t m_hObserverPawn;   // CCSPlayerController 0x918
     inline uintptr_t m_hPawn;           // CCSPlayerController 0x6BC (alias m_hPlayerPawn)
 
-    // ── UC Seed-Triggerbot (Crosshair-ID + Spread-Gate, external) ──────────
+    // ── UC Seed-Triggerbot (echte Seed-/Spread-Praediktion, external) ──────
     // m_iIDEntIndex: Server-Trace unter Fadenkreuz (C_CSPlayerPawn, 0x36CC @ 01.10.2026)
     inline uintptr_t m_iIDEntIndex;
+    // CBasePlayerController: praedizierter Client-Tick (Seed-Tick, UC-Fix:
+    // NICHT globalvars+0x44 verwenden — der kann vom Usercmd-Tick abweichen).
+    inline uintptr_t m_nTickBase;
     // m_fAccuracyPenalty: akkumulierte Ungenauigkeit der Waffe (C_CSWeaponBase)
     inline uintptr_t m_fAccuracyPenalty;
     inline uintptr_t m_bIsScoped;
     inline uintptr_t m_bInReload;
     inline uintptr_t m_iClip1;
     inline uintptr_t m_flRecoilIndex;
+    // C_CSWeaponBase: Feuermodus + Dreh-Ungenauigkeit (UC Seed-Trigger)
+    inline uintptr_t m_weaponMode;
+    inline uintptr_t m_flTurningInaccuracy;
+    // C_BaseEntity: Lauf-/Bewegungsdaten fuer Movement-Inaccuracy
+    inline uintptr_t m_MoveType;
+    inline uintptr_t m_vecVelocity;
+    inline uintptr_t m_vecViewOffset;
+    inline uintptr_t m_bIsWalking;
+    // CCSWeaponBaseVData (ueber m_nSubclassID+8): Spread-/Recovery-Werte
+    inline uintptr_t m_flSpread;
+    inline uintptr_t m_flInaccuracyCrouch;
+    inline uintptr_t m_flInaccuracyStand;
+    inline uintptr_t m_flInaccuracyLadder;
+    inline uintptr_t m_flInaccuracyMove;
+    inline uintptr_t m_flInaccuracyJumpInitial;
+    inline uintptr_t m_flInaccuracyJumpApex;
+    inline uintptr_t m_flMaxSpeed;
+    inline uintptr_t m_nNumBullets;
+    inline uintptr_t m_bIsRevolver;
+    inline uintptr_t m_nRecoveryTransitionStartBullet;
+    inline uintptr_t m_nRecoveryTransitionEndBullet;
+    inline uintptr_t m_flCycleTime;
     // CS2 Target-ID-Delay/Hold (CountdownTimer, UC-Fund 16.10.2026):
     // Die Crosshair-ID erscheint verzögert und bleibt nach dem Verlassen des
     // Ziels kurz gültig. Timestamp liegt bei +0x4 im Timer-Struct.
@@ -137,7 +164,7 @@ namespace schemas {
             offsetsupdater::Register("m_lifeState", 0x354, &m_lifeState);
             offsetsupdater::Register("m_iTeamNum", 0x3E7, &m_iTeamNum);
             offsetsupdater::Register("m_vecAbsOrigin", 0xC8, &m_vecAbsOrigin);
-            // Fallbacks = a2x/cs2-dumper Stand 06.10.2026 (Game-Build 14189;
+            // Fallbacks = a2x/cs2-dumper Stand 23.10.2026 (Game-Build 14192;
             // Schemas unverändert seit 01.10., dw-Adressen +0x2000).
             // Kollisionen (Spotted/C4, AttributeManager/Chicken) zusätzlich
             // per Klassen-Override in OffsetsUpdater.cpp abgesichert.
@@ -147,8 +174,8 @@ namespace schemas {
             offsetsupdater::Register("m_bPawnIsAlive", 0x934, &m_bPawnIsAlive);
             offsetsupdater::Register("m_hOriginalControllerOfCurrentPawn", 0x950, &m_hOriginalControllerOfCurrentPawn);
             // m_entitySpottedState: Klassen-Override (C_CSPlayerPawn) in
-            // OffsetsUpdater.cpp; Fallback = klassen-korrekter Wert (15.10.2026).
-            offsetsupdater::Register("m_entitySpottedState", 0x1E80, &m_entitySpottedState);
+            // OffsetsUpdater.cpp; Fallback = klassen-korrekter Wert (23.10.2026).
+            offsetsupdater::Register("m_entitySpottedState", 0x1E88, &m_entitySpottedState);
             offsetsupdater::Register("m_bSpottedByMask", 0xC, &m_bSpottedByMask);
             offsetsupdater::Register("m_bBombTicking", 0x1288, &m_bBombTicking);
             offsetsupdater::Register("m_nBombSite", 0x128C, &m_nBombSite);
@@ -185,9 +212,9 @@ namespace schemas {
             offsetsupdater::Register("m_pCameraServices", 0x1328, &m_pCameraServices);
             offsetsupdater::Register("m_pAimPunchServices", 0x1598, &m_pAimPunchServices);
             offsetsupdater::Register("m_pMovementServices", 0x1330, &m_pMovementServices);
-            // Stand 15.10.2026 (a2x): Schemas um +0x10 verschoben (m_angEyeAngles
-            // 0x35F0->0x3600 usw.) — alte Werte lieferten "eingefrorene" Winkel!
-            offsetsupdater::Register("m_iShotsFired", 0x1EB0, &m_iShotsFired);
+            // Stand 23.10.2026 (a2x, Build 14192): nur kleine Deltas (m_iShotsFired 0x1EB0->0x1EB8,
+            // m_bIsScoped 0x1E98->0x1EA0); 15.10. war +0x10 � alte Werte lieferten "eingefrorene" Winkel!
+            offsetsupdater::Register("m_iShotsFired", 0x1EB8, &m_iShotsFired);
             offsetsupdater::Register("m_fFlags", 0x3F4, &m_fFlags);
             offsetsupdater::Register("m_vecAbsVelocity", 0x3F8, &m_vecAbsVelocity);
             offsetsupdater::Register("m_angEyeAngles", 0x3600, &m_angEyeAngles);
@@ -205,6 +232,10 @@ namespace schemas {
             // C_BaseCSGrenade (Stand 01.10.2026) — alte 0x1CF0/0x1CE3 waren falsch
             offsetsupdater::Register("m_flThrowStrength", 0x1F30, &m_flThrowStrength);
             offsetsupdater::Register("m_bPinPulled", 0x1F23, &m_bPinPulled);
+            // Waffen-VData (Throw Preview 24.10.2026): a2x 14192 m_nSubclassID 0x380,
+            // m_flThrowVelocity 0x858. +8 hinter m_nSubclassID = CCSWeaponBaseVData*.
+            offsetsupdater::Register("m_nSubclassID", 0x380, &m_nSubclassID);
+            offsetsupdater::Register("m_flThrowVelocity", 0x858, &m_flThrowVelocity);
             // Granaten-Projektile (a2x-Dump 15.10.2026) — exakte Ballistik + Zünder
             offsetsupdater::Register("m_flDetonateTime", 0x1270, &m_flDetonateTime);
             offsetsupdater::Register("m_hThrower", 0x1290, &m_hThrower);
@@ -225,14 +256,38 @@ namespace schemas {
             offsetsupdater::Register("m_iObserverMode", 0x48, &m_iObserverMode);
             offsetsupdater::Register("m_hObserverPawn", 0x930, &m_hObserverPawn);
             offsetsupdater::Register("m_hPawn", 0x6BC, &m_hPawn);
-            // UC Seed-Triggerbot: Fallbacks Stand 15.10.2026 (a2x/cs2-dumper),
+            // UC Seed-Triggerbot: Fallbacks Stand 23.10.2026 (a2x/cs2-dumper),
             // werden beim Start per Auto-Refresh live korrigiert.
             offsetsupdater::Register("m_iIDEntIndex", 0x36DC, &m_iIDEntIndex);
+            offsetsupdater::Register("m_nTickBase", 0x6B8, &m_nTickBase);
             offsetsupdater::Register("m_fAccuracyPenalty", 0x1A18, &m_fAccuracyPenalty);
-            offsetsupdater::Register("m_bIsScoped", 0x1E98, &m_bIsScoped);
+            offsetsupdater::Register("m_bIsScoped", 0x1EA0, &m_bIsScoped);
             offsetsupdater::Register("m_bInReload", 0x1A3C, &m_bInReload);
             offsetsupdater::Register("m_iClip1", 0x1928, &m_iClip1);
             offsetsupdater::Register("m_flRecoilIndex", 0x1A28, &m_flRecoilIndex);
+            // Echte Seed-/Spread-Praediktion (UC "Perfect External Seed Trigger").
+            // Fallbacks = a2x-Dump 09.11.2026. Namen kommen live aus dem Dump;
+            // m_flMaxSpeed existiert nur einmal (VData), m_bIsWalking ist in
+            // C_CSPlayerPawn (erste Nennung gewinnt) korrekt.
+            offsetsupdater::Register("m_weaponMode", 0x1A00, &m_weaponMode);
+            offsetsupdater::Register("m_flTurningInaccuracy", 0x1A14, &m_flTurningInaccuracy);
+            offsetsupdater::Register("m_MoveType", 0x525, &m_MoveType);
+            offsetsupdater::Register("m_vecVelocity", 0x430, &m_vecVelocity);
+            offsetsupdater::Register("m_vecViewOffset", 0xF60, &m_vecViewOffset);
+            offsetsupdater::Register("m_bIsWalking", 0x1E80, &m_bIsWalking);
+            offsetsupdater::Register("m_flSpread", 0x750, &m_flSpread);
+            offsetsupdater::Register("m_flInaccuracyCrouch", 0x758, &m_flInaccuracyCrouch);
+            offsetsupdater::Register("m_flInaccuracyStand", 0x760, &m_flInaccuracyStand);
+            offsetsupdater::Register("m_flInaccuracyLadder", 0x778, &m_flInaccuracyLadder);
+            offsetsupdater::Register("m_flInaccuracyMove", 0x788, &m_flInaccuracyMove);
+            offsetsupdater::Register("m_flInaccuracyJumpInitial", 0x7B8, &m_flInaccuracyJumpInitial);
+            offsetsupdater::Register("m_flInaccuracyJumpApex", 0x7BC, &m_flInaccuracyJumpApex);
+            offsetsupdater::Register("m_flMaxSpeed", 0x748, &m_flMaxSpeed);
+            offsetsupdater::Register("m_nNumBullets", 0x730, &m_nNumBullets);
+            offsetsupdater::Register("m_bIsRevolver", 0x71E, &m_bIsRevolver);
+            offsetsupdater::Register("m_nRecoveryTransitionStartBullet", 0x850, &m_nRecoveryTransitionStartBullet);
+            offsetsupdater::Register("m_nRecoveryTransitionEndBullet", 0x854, &m_nRecoveryTransitionEndBullet);
+            offsetsupdater::Register("m_flCycleTime", 0x738, &m_flCycleTime);
             // UC-Fund 16.10.2026 (a2x-Dump): Target-ID-Timer des Pawns.
             // Namen sind im Dump eindeutig (kein Klassen-Override nötig).
             offsetsupdater::Register("m_delayTargetIDTimer", 0x36E0, &m_delayTargetIDTimer);
@@ -264,26 +319,39 @@ namespace offsets {
     inline uintptr_t dwViewAngles;
     // Bhop-Button (cs2-dumper output/buttons.hpp — UC-Standard: 65537=+jump)
     inline uintptr_t dwJumpButton;
+    inline uintptr_t dwAttackButton;
+    // engine2.dll — Build-Nummer (Diagnose + Update-Erkennung)
+    inline uintptr_t dwBuildNumber;
+    // engine2.dll — SignOnState-Gate (Writes erst bei SIGNONSTATE_FULL=6)
+    inline uintptr_t dwNetworkGameClient;
+    inline uintptr_t dwNetworkGameClient_signOnState;
 
     namespace detail {
         inline bool _registered = []() -> bool {
-            // Fallbacks = a2x/cs2-dumper Stand 15.10.2026 (alle dw um ~+0x9000
-            // verschoben vs. 09.10.). SigScan lockt dwViewMatrix/dwEntityList
-            // ggf. auf live verifizierte Werte — gelockte fasst der Updater
-            // nicht an; alle anderen korrigiert der Auto-Refresh beim Start.
-            offsetsupdater::Register("dwEntityList", 0x271A908, &dwEntityList);
-            offsetsupdater::Register("dwLocalPlayerController", 0x253CB78, &dwLocalPlayerController);
-            offsetsupdater::Register("dwLocalPlayerPawn", 0x2565718, &dwLocalPlayerPawn);
-            offsetsupdater::Register("dwViewMatrix", 0x256B020, &dwViewMatrix);
-            offsetsupdater::Register("dwPlantedC4", 0x24CB3C0, &dwPlantedC4);
-            offsetsupdater::Register("dwGlobalVars", 0x2230090, &dwGlobalVars);
-            offsetsupdater::Register("dwSensitivity", 0x2562A18, &dwSensitivity);
+            // Fallbacks = a2x/cs2-dumper Stand 09.11.2026 (nach CS2-Update
+            // 08.11.2026). SigScan lockt die dw-Werte live; jump/attack werden
+            // zusätzlich direkt über die KeyButton-Liste (Namen!) aufgelöst.
+            offsetsupdater::Register("dwEntityList", 0x271FBB8, &dwEntityList);
+            offsetsupdater::Register("dwLocalPlayerController", 0x2542548, &dwLocalPlayerController);
+            offsetsupdater::Register("dwLocalPlayerPawn", 0x256A948, &dwLocalPlayerPawn);
+            offsetsupdater::Register("dwViewMatrix", 0x2570250, &dwViewMatrix);
+            offsetsupdater::Register("dwPlantedC4", 0x24D0B70, &dwPlantedC4);
+            offsetsupdater::Register("dwGlobalVars", 0x2235108, &dwGlobalVars);
+            offsetsupdater::Register("dwSensitivity", 0x2567C48, &dwSensitivity);
             offsetsupdater::Register("dwSensitivity_sensitivity", 0x58, &dwSensitivity_sensitivity);
-            // 15.10.: CSGOInput 0x257B640; ViewAngles = CSGOInput + 0x688.
-            offsetsupdater::Register("dwCSGOInput", 0x257B640, &dwCSGOInput);
-            offsetsupdater::Register("dwViewAngles", 0x257BCC8, &dwViewAngles);
-            // buttons.hpp (Stand 15.10.2026: jump=0x22343E0)
-            offsetsupdater::Register("jump", 0x22343E0, &dwJumpButton);
+            // Global-Adresse dwViewAngles liegt im .data 0x688 Byte hinter der
+            // Global-Adresse dwCSGOInput (0x2580A10 + 0x688 = 0x2581098).
+            // ACHTUNG: NICHT *(dwCSGOInput)+0x688 — das ist ein CInput-Feld.
+            offsetsupdater::Register("dwCSGOInput", 0x2580A10, &dwCSGOInput);
+            offsetsupdater::Register("dwViewAngles", 0x2581098, &dwViewAngles);
+            // buttons.hpp (Build 09.11.2026: jump=0x2239460, attack=0x2238F50)
+            offsetsupdater::Register("jump", 0x2239460, &dwJumpButton);
+            offsetsupdater::Register("attack", 0x2238F50, &dwAttackButton);
+            // engine2: SignOn-Gate (Writes erst wenn FULL — gegen Steam-Logon-Crash)
+            offsetsupdater::Register("dwNetworkGameClient", 0x9B88C0, &dwNetworkGameClient);
+            offsetsupdater::Register("dwNetworkGameClient_signOnState", 0x230, &dwNetworkGameClient_signOnState);
+            // engine2: Build-Nummer (Cache-Validierung + Update-Watcher)
+            offsetsupdater::Register("dwBuildNumber", 0x6BA028, &dwBuildNumber);
             return true;
         }();
     }

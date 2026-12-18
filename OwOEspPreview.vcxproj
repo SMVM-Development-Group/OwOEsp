@@ -19,6 +19,9 @@
     <UseDebugLibraries>false</UseDebugLibraries>
     <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
+    <!-- FileTracker umgehen: verhindert sporadische MSB6003 "user-mapped
+         section"-Fehler (tlog-Mappings) auf diesem System. -->
+    <TrackFileAccess>false</TrackFileAccess>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ImportGroup Label="ExtensionSettings">
@@ -33,7 +36,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>OWO_PREVIEW;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <PrecompiledHeader>Use</PrecompiledHeader>
@@ -59,9 +62,11 @@
     <ClInclude Include="ui\MenuModel.h" />
     <ClInclude Include="ui\Theme.h" />
     <ClInclude Include="ui\MenuAssets.h" />
+    <ClInclude Include="ui\Icons.h" />
     <ClInclude Include="core\SDK.h" />
     <ClInclude Include="core\Globals.h" />
     <ClInclude Include="core\Config.h" />
+    <ClInclude Include="core\OnlineConfigs.h" />
     <ClInclude Include="core\Input.h" />
     <ClInclude Include="features\Offsets.h" />
     <ClInclude Include="features\Cache.h" />
@@ -71,6 +76,8 @@
     <ClInclude Include="features\Triggerbot.h" />
     <ClInclude Include="features\Aimbot.h" />
     <ClInclude Include="features\Recoil.h" />
+    <ClInclude Include="features\AntiRecoil.h" />
+    <ClInclude Include="features\AntiRecoilData.h" />
     <ClInclude Include="features\ESP.h" />
     <ClInclude Include="render\Renderer.h" />
   </ItemGroup>
@@ -79,6 +86,7 @@
     <ClCompile Include="core\Globals.cpp" />
     <ClCompile Include="core\OffsetsUpdater.cpp" />
     <ClCompile Include="core\Config.cpp" />
+    <ClCompile Include="core\OnlineConfigs.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
     </ClCompile>
@@ -87,7 +95,10 @@
     <ClCompile Include="ui\MenuModel.cpp" />
     <ClCompile Include="ui\Theme.cpp" />
     <ClCompile Include="ui\MenuAssets.cpp" />
+    <ClCompile Include="ui\Icons.cpp" />
     <ClCompile Include="memory.cpp" />
+    <ClCompile Include="features\ESP.cpp" />
+    <ClCompile Include="features\Weapons.cpp" />
     <ClCompile Include="imgui\imgui.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -106,6 +117,9 @@
     <ClCompile Include="imgui\backends\imgui_impl_dx11.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="resources\MenuAssets.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

@@ -17,8 +17,13 @@ const char* kBoxStyles[]   = { "Corner", "Full", "Filled" };
 const char* kRadarShapes[] = { "Rund", "Eckig" };
 const char* kHAligns[]     = { "Links", "Mitte", "Rechts" };
 const char* kVAligns[]     = { "Oben", "Mitte", "Unten" };
-const char* kTriggerModes[] = { "Legacy Pixel", "Crosshair UC", "Seed Hybrid" };
-const char* kCrossStyles[] = { "Simple", "Punkt", "Kreis", "Kreuz+Punkt", "Stern", "X", "Swastika" };
+const char* kTriggerModes[] = { "Legacy Pixel", "Crosshair UC", "Seed Predict" };
+const char* kParticleModes[] = { "Schnee", "Glow-Bubbles", "Regen" };const char* kCrossStyles[] = { "Simple", "Punkt", "Kreis", "Kreuz+Punkt", "Stern", "X", "Swastika" };
+const char* kPersonalities[] = { "Friendly", "Angry", "Toxic" };
+const char* kAiProviders[]  = {
+    "Pollinations (ohne Key)", "Groq (Free-Key)", "Google Gemini (Free)",
+    "OpenRouter (Free)", "Eigener Endpoint"
+};
 
 SettingDef Bool (const char* l, bool* v) {
     SettingDef s; s.type = SettingType::Bool;  s.label = l; s.ptr = v; return s;
@@ -42,6 +47,14 @@ SettingDef Key  (const char* l, int* v, int target) {
     SettingDef s; s.type = SettingType::Key;   s.label = l; s.ptr = v;
     s.keyTarget = target; return s;
 }
+SettingDef Txt  (const char* l, char* v, int maxLen) {
+    SettingDef s; s.type = SettingType::Text;  s.label = l; s.ptr = v;
+    s.textMax = maxLen; return s;
+}
+SettingDef Sec  (const char* l, char* v, int maxLen) {
+    SettingDef s; s.type = SettingType::Secret; s.label = l; s.ptr = v;
+    s.textMax = maxLen; return s;
+}
 
 } // namespace
 
@@ -51,7 +64,7 @@ void RegisterMenuModel() {
     if (!g_model.empty()) return;
 
     // ── Visuals ──────────────────────────────────────────────────────────────
-    CategoryDef visuals; visuals.name = "Visuals"; visuals.icon = "A";
+    CategoryDef visuals; visuals.name = "Visuals"; visuals.icon = icons::Eye;
     {
         ModuleDef esp; esp.name = "ESP"; esp.enabled = &g_cfg.enabled;
         esp.desc = "Boxen, Health, Namen, Snaplines, Head Dot, Distanz";
@@ -85,7 +98,7 @@ void RegisterMenuModel() {
         visuals.modules.push_back(sk);
 
         ModuleDef tp; tp.name = "Throw Preview"; tp.enabled = &g_cfg.throwPreview;
-        tp.desc = "UC-Formel: Pitch-Korrektur, Speed 1090, Vel*1.25, Grav 800";
+        tp.desc = "Flugbahn + Landepunkt aus echter Map-Kollision (Boeden/Waende)";
         tp.settings = {
             Col("Farbe", g_cfg.throwPreviewColor),
             Flt("Boden-Offset", &g_cfg.throwGroundOffset, -400.f, 400.f, "%.0f u"),
@@ -145,12 +158,27 @@ void RegisterMenuModel() {
         visuals.modules.push_back(rd);
 
         ModuleDef ur; ur.name = "Util Radius"; ur.enabled = &g_cfg.utilRadiusEnable;
-        ur.desc = "Smoke-Kreis + Molo-Flammen am Boden (Sperrflächen)";
+        ur.desc = "Smoke-Scheibe + Flammenflaeche, folgen dem Terrain";
         ur.settings = {
             Bool("Smokes", &g_cfg.utilRadiusSmoke),
             Bool("Feuer",  &g_cfg.utilRadiusFire),
         };
         visuals.modules.push_back(ur);
+
+        // Welt-Partikel: Wetter als echte Weltobjekte (Schnee/Bubbles/Regen).
+        ModuleDef wp; wp.name = "World Particles"; wp.enabled = &g_cfg.worldParticlesEnable;
+        wp.desc = "Schnee / Glow-Bubbles / Regen in der Welt — steht in der Map und zieht beim Laufen vorbei";
+        wp.settings = {
+            Cho ("Modus",   &g_cfg.worldParticlesMode, kParticleModes, 3),
+            Int ("Dichte",  &g_cfg.worldParticlesDensity, 10, 300, "%d"),
+            Flt ("Groesse", &g_cfg.worldParticlesSize, 0.5f, 12.f, "%.1f px"),
+            Flt ("Speed",   &g_cfg.worldParticlesSpeed, 0.1f, 4.f, "%.2f"),
+            Flt ("Radius",  &g_cfg.worldParticlesRadius, 150.f, 2500.f, "%.0f u"),
+            Flt ("Drift",   &g_cfg.worldParticlesDrift, 0.f, 4.f, "%.2f"),
+            Bool("Glow",    &g_cfg.worldParticlesGlow),
+            Col ("Farbe",   g_cfg.worldParticlesColor),
+        };
+        visuals.modules.push_back(wp);
 
         ModuleDef spec; spec.name = "Spectator Liste"; spec.enabled = &g_cfg.specListEnable;
         spec.desc = "Zeigt nur, wer MIR zuschaut (Observer-Ziel = du)";
@@ -160,17 +188,17 @@ void RegisterMenuModel() {
     }
 
     // ── Combat ───────────────────────────────────────────────────────────────
-    CategoryDef combat; combat.name = "Combat"; combat.icon = "B";
+    CategoryDef combat; combat.name = "Combat"; combat.icon = icons::Crosshair;
     {
         ModuleDef tb; tb.name = "Triggerbot"; tb.enabled = &g_cfg.triggerbotEnable;
-        tb.desc = "Crosshair-ID + Seed-Gate; Ray-Check + Stand-Gate gegen CS2 ID-Delay/Hold";
+        tb.desc = "Crosshair-ID + echte Seed-/Spread-Praediktion + Ray-Check; Wallbang durch duenne Waende (Kollisions-Bins)";
         tb.settings = {
             Cho ("Modus",             &g_cfg.triggerbotMode, kTriggerModes, 3),
             Bool("Team Check", &g_cfg.triggerbotCheckTeam),
             Bool("Wand-Check", &g_cfg.triggerbotCheckVis),
             Bool("Smoke-Check (kein Feuer in Smoke)", &g_cfg.triggerSmokeCheck),
-            Bool("Seed-Gate (Spread)", &g_cfg.triggerbotSeedGate),
-            Flt ("Max Penalty", &g_cfg.triggerbotMaxPenalty, 0.05f, 2.f, "%.2f"),
+            Bool("Seed-Predict (echtes Spread)", &g_cfg.triggerbotSeedGate),
+            Flt ("Max Penalty (Fallback)", &g_cfg.triggerbotMaxPenalty, 0.05f, 2.f, "%.2f"),
             Bool("Scope-Check (Sniper)", &g_cfg.triggerbotScopeCheck),
             Bool("Block Nade/Messer", &g_cfg.triggerbotBlockBadWeapons),
             Flt ("Fadenkreuz-Radius", &g_cfg.triggerbotPx, 2.f, 60.f, "%.0f px"),
@@ -179,6 +207,8 @@ void RegisterMenuModel() {
             Int ("Burst-Gap",         &g_cfg.triggerbotBurstGap, 0, 500, "%d ms"),
             Int ("Latch (Flicks)",    &g_cfg.triggerbotLatchMs, 0, 300, "%d ms"),
             Bool("Ray-Check (ID-Hold-Fix)", &g_cfg.triggerbotRayCheck),
+            Bool("Wallbang (durch duenne Waende)", &g_cfg.triggerbotWallbang),
+            Int ("Wallbang max. Dicke", &g_cfg.triggerbotWallbangMaxThick, 8, 96, "%d u"),
             Int ("Max Speed",         &g_cfg.triggerbotMaxSpeed, 0, 400, "%d u/s (0=aus)"),
             Flt ("Recoil Kontrolle",  &g_cfg.triggerbotRecoil, 0.f, 20.f, "%.1f px"),
             Bool("Debug-Log", &g_cfg.triggerbotShowDebug),
@@ -186,11 +216,31 @@ void RegisterMenuModel() {
         };
         combat.modules.push_back(tb);
 
+        // Anti Recoil: echte, pro Waffe hinterlegte Spray-Muster
+        // (features/AntiRecoilData.h). Die Waffe wird automatisch aus
+        // m_iItemDefinitionIndex erkannt; pro Schuss wird genau ein
+        // Muster-Delta bewegt.
+        ModuleDef ar; ar.name = "Anti Recoil"; ar.enabled = &g_cfg.antiRecoilEnable;
+        ar.desc = "Echte Spray-Muster fuer 16 Waffen (AK, M4A4, M4A1-S, AUG, SG553, Galil, FAMAS, M249, MP9, MP7, MP5-SD, MAC-10, UMP-45, P90, Bizon, CZ75). Waffe wird automatisch erkannt.";
+        ar.settings = {
+            Flt ("Sensitivitaet (0 = Auto)", &g_cfg.antiRecoilSensitivity, 0.f, 10.f, "%.2f"),
+            Flt ("Staerke",                  &g_cfg.antiRecoilStrength, 0.f, 150.f, "%.0f %%"),
+            Flt ("X-Scale",                  &g_cfg.antiRecoilXScale, 0.5f, 2.f, "%.2f"),
+            Flt ("Y-Scale",                  &g_cfg.antiRecoilYScale, 0.5f, 2.f, "%.2f"),
+            Flt ("Humanize",                 &g_cfg.antiRecoilHumanize, 0.f, 100.f, "%.0f %%"),
+            Int ("Max Schuesse",             &g_cfg.antiRecoilMaxShots, 0, 100, "%d (0=alle)"),
+            Bool("Indikator",                &g_cfg.antiRecoilShowIndicator),
+            Bool("Aim hat Vorrang",          &g_cfg.recoilAimComp),
+        };
+        combat.modules.push_back(ar);
+
         ModuleDef aim; aim.name = "Aim Assist"; aim.enabled = &g_cfg.aimEnable;
-        aim.desc = "Human: Jitter + Overshoot, nur Sichtbare";
+        aim.desc = "Human: Jitter + Overshoot, im Spray exakt";
         aim.settings = {
             Bool("Vis-Check (kein Wall-Lock)", &g_cfg.aimCheckVis),
             Bool("Smoke-Check (kein Lock in Smoke)", &g_cfg.aimSmokeCheck),
+            Bool("Spray-Lock (exakt im Spray)", &g_cfg.aimSprayLock),
+            Flt("Punch-Vorhaltung", &g_cfg.aimPunchComp, 0.f, 2.f, "%.1f"),
             Flt("Smoothing",       &g_cfg.aimSmooth, 1.f, 20.f, "%.1f"),
             Flt("Speed",           &g_cfg.aimSpeed, 0.5f, 5.f, "%.1fx"),
             Flt("Humanize (Jitter)", &g_cfg.aimHumanize, 0.f, 15.f, "%.1f px"),
@@ -223,16 +273,44 @@ void RegisterMenuModel() {
     }
 
     // ── Movement ─────────────────────────────────────────────────────────────
-    CategoryDef movement; movement.name = "Movement"; movement.icon = "C";
+    CategoryDef movement; movement.name = "Movement"; movement.icon = icons::Move;
     {
         ModuleDef bh; bh.name = "Bhop"; bh.enabled = &g_cfg.bhopEnable;
-        bh.desc = "Space halten — huepft, sobald du am Boden bist";
-        bh.settings = {};
+        bh.desc = "Space halten — läuft selbst an, huepft automatisch, Auto-Strafe hält den Blick im Air-Accel-Arbeitspunkt und baut Speed auf. In der Luft W loslassen!";
+        bh.settings = {
+            Bool("Auto-Strafe",   &g_cfg.bhopAutoStrafe),
+            Flt ("Strafe-Stärke", &g_cfg.bhopStrafeStrength, 10.f, 200.f, "%.0f%%"),
+        };
         movement.modules.push_back(bh);
     }
 
+    // ── Social ───────────────────────────────────────────────────────────────
+    CategoryDef social; social.name = "Social"; social.icon = icons::Users;
+    {
+        ModuleDef ac; ac.name = "AutoChat"; ac.enabled = &g_cfg.autoChatEnable;
+        ac.desc = "KI-Persona im Chat: Vorstellung bei Rundenstart + Antworten auf Team-/All-Chat. Braucht CS2 mit -condebug (console.log). Internet-KI: Groq/Gemini/OpenRouter mit kostenlosem API-Key (z.B. console.groq.com/keys); ohne Key Fallback auf Pollinations/lokale Antworten. Sendet per Tastatur-Simulation.";
+        ac.settings = {
+            Txt ("Modellname",         g_cfg.autoChatName, (int)sizeof(g_cfg.autoChatName)),
+            Cho ("Persönlichkeit",     &g_cfg.autoChatPersonality, kPersonalities, 3),
+            Bool("Internet-KI",        &g_cfg.autoChatUseAI),
+            Cho ("KI-Anbieter",        &g_cfg.autoChatAiProvider, kAiProviders, 5),
+            Txt ("KI-Modell (leer = Default)", g_cfg.autoChatAiModel, (int)sizeof(g_cfg.autoChatAiModel)),
+            Sec ("API-Key",            g_cfg.autoChatAiKey, (int)sizeof(g_cfg.autoChatAiKey)),
+            Txt ("Eigene KI-URL",      g_cfg.autoChatAiUrl, (int)sizeof(g_cfg.autoChatAiUrl)),
+            Bool("Intro bei Rundenstart", &g_cfg.autoChatIntro),
+            Bool("Intro jede Runde",   &g_cfg.autoChatIntroEveryRound),
+            Bool("Auf Team-Chat antworten", &g_cfg.autoChatReplyTeam),
+            Bool("Auf All-Chat antworten",  &g_cfg.autoChatReplyAll),
+            Int ("Antwort-Chance",     &g_cfg.autoChatChance, 0, 100, "%d %%"),
+            Int ("Cooldown",           &g_cfg.autoChatCooldownMs, 1000, 60000, "%d ms"),
+            Bool("Nur im Stand senden", &g_cfg.autoChatWaitStationary),
+            Txt ("Log-Pfad (leer = auto)", g_cfg.autoChatLogPath, (int)sizeof(g_cfg.autoChatLogPath)),
+        };
+        social.modules.push_back(ac);
+    }
+
     // ── UI ───────────────────────────────────────────────────────────────────
-    CategoryDef uiCat; uiCat.name = "UI"; uiCat.icon = "D";
+    CategoryDef uiCat; uiCat.name = "UI"; uiCat.icon = icons::Grid;
     {
         ModuleDef ch; ch.name = "Fadenkreuz"; ch.enabled = &g_cfg.crosshairEnable;
         ch.desc = "7 Stile: Simple, Punkt, Kreis, Kreuz+Punkt, Stern, X, Swastika";
@@ -261,6 +339,7 @@ void RegisterMenuModel() {
     g_model.push_back(visuals);
     g_model.push_back(combat);
     g_model.push_back(movement);
+    g_model.push_back(social);
     g_model.push_back(uiCat);
 }
 

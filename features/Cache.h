@@ -47,8 +47,10 @@ inline int NadeKindFromProjName(const char* n) {
 }
 
 // ── Selbstkalibrierung Reader → Render (lockfrei, relaxed) ──────────────────
-// g_nadeSpeedK: Basis-Wurfgeschwindigkeit der Formel (0.7*strength+0.3)*K.
-// Der Reader misst echte Würfe (m_vInitialVelocity) und korrigiert live.
+// g_nadeSpeedK: Basis-Wurfgeschwindigkeit [u/s] (bereits die *0.9-gemappte
+// Endgeschwindigkeit, vgl. Formel in GrenadeVisuals). Vorrang hat der Live-
+// Read von m_flThrowVelocity aus der Waffen-VData; K ist Fallback und wird
+// aus echten Würfen nachkalibriert. Standard 675 = 750*0.9 (Flash/Smoke/HE).
 // g_nadeFuseS: Zünderzeiten je NadeKind — Reader lernt aus echten Projektilen
 // (m_flDetonateTime - m_flSpawnTime); Pre-Throw-Schätzung nutzt sie.
 extern std::atomic<float> g_nadeSpeedK;
@@ -99,6 +101,11 @@ struct AimCache {
     int       localTeam = 0;
     Matrix4x4 vm;
     bool      valid     = false;
+    // Spotted-Maske liefert ueberhaupt Daten (in den letzten 3 s war min. ein
+    // Masken-Bit gesetzt). false = Reader liest die falsche Stelle -> die
+    // Vis-Gates wuerden JEDES Ziel verwerfen. Render-Seite faellt dann auf
+    // fail-open zurueck statt still nichts zu tun.
+    bool      visDataOk = false;
     uint32_t  stampMs   = 0; // Reader-Zeitpunkt (Alter = GetTickCount()-stamp)
 };
 
@@ -162,6 +169,7 @@ struct GameCache {
     bool       holdingUtil    = false;
     bool       pinPulled      = false;
     float      throwStrength  = 1.f;   // 0..1
+    float      throwBaseVel   = 0.f;   // m_flThrowVelocity der Waffen-VData (0 = unbekannt)
     int        utilWeaponId   = 0;
 
     uintptr_t  localPawnAddr  = 0; // eigener Pawn (Spec-Matching: wer schaut mir zu)
@@ -316,6 +324,7 @@ extern std::thread       g_readThread;
 extern std::thread       g_bhopThread;
 extern std::thread       g_chamsThread;
 extern std::thread       g_smoothThread;
+extern std::thread       g_autoChatThread;
 extern std::atomic<int>  g_scrW;
 extern std::atomic<int>  g_scrH;
 
