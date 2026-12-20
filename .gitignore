@@ -1,0 +1,23 @@
+# Build outputs
+obj/
+x64/
+build/
+out/
+output/
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.log
+
+# Local configs & internal notes
+.freebuff/
+AGENTS.md
+imgui.ini
+PixelMommySense.cfg
